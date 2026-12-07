@@ -1,0 +1,10 @@
+[Unit]
+Description=LeLamp gesture board bridge (ESP32 on /dev/ttyUSB0 -> SSE :8765)
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/gesture_bridge
+ExecStart=/usr/bin/python3 -u /home/pi/gesture_bridge/pi_bridge.py
+Restart=on-failure
+RestartSec=2

@@ -1,0 +1,18 @@
+[Unit]
+Description=LeLamp agent (main_agent.py: voice, motion, camera, LEDs)
+Wants=network-online.target sound.target
+After=network-online.target sound.target lelamp-pose.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pi/lelamp_runtime
+ExecStart=/home/pi/.local/bin/uv run main_agent.py
+Environment=PYTHONUNBUFFERED=1
+# SIGTERM makes main_agent park the arm slowly and then switch torque off
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

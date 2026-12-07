@@ -1,0 +1,25 @@
+# secrets: real values only in ~/lelamp_runtime/.env on the Pi
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# local / generated
+.DS_Store
+__pycache__/
+*.pyc
+*.bak*
+*.log
+node_modules/
+.venv/
+
+# recordings and captured speech (other people's voices)
+*.wav
+recordings/
+asr_samples/
+
+# large model weights (download on the Pi, see HANDOVER.md)
+*.pt
+*.onnx
+models/

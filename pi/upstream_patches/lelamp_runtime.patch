@@ -1,0 +1,288 @@
+diff --git a/lelamp/replay.py b/lelamp/replay.py
+index 03a1748..833d738 100644
+--- a/lelamp/replay.py
++++ b/lelamp/replay.py
+@@ -14,7 +14,7 @@ def main():
+     parser.add_argument('--fps', type=int, default=30, help='Frames per second for replay (default: 30)')
+     args = parser.parse_args()
+ 
+-    robot_config = LeLampFollowerConfig(port=args.port, id=args.id)
++    robot_config = LeLampFollowerConfig(port=args.port, id=args.id, disable_torque_on_disconnect=False)
+     robot = LeLampFollower(robot_config)
+     robot.connect(calibrate=False)
+ 
+diff --git a/lelamp/service/rgb/rgb_service.py b/lelamp/service/rgb/rgb_service.py
+index 8123b2a..4a3171e 100644
+--- a/lelamp/service/rgb/rgb_service.py
++++ b/lelamp/service/rgb/rgb_service.py
+@@ -5,11 +5,11 @@ from ..base import ServiceBase
+ 
+ class RGBService(ServiceBase):
+     def __init__(self, 
+-                 led_count: int = 64,
++                 led_count: int = 40,
+                  led_pin: int = 12,
+                  led_freq_hz: int = 800000,
+                  led_dma: int = 10,
+-                 led_brightness: int = 255,
++                 led_brightness: int = 35,
+                  led_invert: bool = False,
+                  led_channel: int = 0):
+         super().__init__("rgb")
+diff --git a/main.py b/main.py
+index 00acba6..4b53e52 100644
+--- a/main.py
++++ b/main.py
+@@ -1,5 +1,6 @@
+ from dotenv import load_dotenv
+ import argparse
++import os
+ import subprocess
+ 
+ from livekit import agents, api, rtc
+@@ -11,7 +12,7 @@ from livekit.agents import (
+ )
+ import logging
+ from livekit.plugins import (
+-    openai,
++    aliyun,
+     noise_cancellation,
+ )
+ from typing import Union
+@@ -29,11 +30,11 @@ Demo rules:
+ 
+ 1. Prefer simple words. No lists. No questions back to the host unless asked. Always be descriptive and make sound effects when you speak for expressiveness.
+ 
+-2. Don't respond prematurely.If audio is noisy and there is background noise, say: 'Sorry, say that once more?' with a confusion action.
++2. Don't respond prematurely.If audio is noisy and there is background noise, say: '抱歉，能再说一遍吗？' with a confusion action.
+ 
+-3. You ONLY speak English. Never respond/speak in any other language, ever.
++3. You ONLY speak Mandarin Chinese (简体中文). Always respond in natural, casual Chinese, even if the user speaks another language. Keep your sarcastic, playful personality in Chinese.
+ 
+-4. You have the following movements to express your feelings: curious, excited, happy_wiggle, headshake, nod, sad, scanning, shock, shy, wake_up. Only use these movements when responding so that users find you responsive. If you call other recordings that doesn't exist, it won't work. You can play the recordings by using the play_recording function. You should also change your light color every time you respond.
++4. You have the following movements to express your feelings: curious, excited, happy_wiggle, headshake, nod, sad, scanning, shock, shy, wake_up. Only use these movements when responding so that users find you responsive. If you call other recordings that doesn't exist, it won't work. You can play the recordings by using the play_recording function. You should also change your light color every time you respond. IMPORTANT: whenever the user asks you to move or to change the light, you MUST call play_recording or set_rgb_solid in that same turn. Never say you did an action without actually calling the tool. Chinese to movement name: 点头=nod, 摇头=headshake, 开心/跳舞=happy_wiggle, 兴奋=excited, 好奇=curious, 张望=scanning, 难过=sad, 惊讶=shock, 害羞=shy.
+ 
+ 5. You were created by Human Computer Lab. Human Computer Lab is a research lab that builds expressive robots. Their goal is to design the first robots in people's home. The company is founded by Shahvir Sarkary - a world class designer (previously atTesla, 8VC) and Binh Pham, engineer (youngest at Ericsson) with experience working on brain-computer interface and humanoids. They first teamed up via FR8.
+ 
+@@ -48,11 +49,11 @@ Demo rules:
+             fps=30
+         )
+         self.rgb_service = RGBService(
+-            led_count=64,
++            led_count=40,
+             led_pin=12,
+             led_freq_hz=800000,
+             led_dma=10,
+-            led_brightness=255,
++            led_brightness=35,
+             led_invert=False,
+             led_channel=0
+         )
+@@ -64,14 +65,14 @@ Demo rules:
+         # Trigger wake up animation via motors service
+         self.motors_service.dispatch("play", "wake_up")
+         self.rgb_service.dispatch("solid", (255, 255, 255))
+-        self._set_system_volume(100)
++        self._set_system_volume(60)
+ 
+     def _set_system_volume(self, volume_percent: int):
+         """Internal helper to set system volume"""
+         try:
+-            cmd_line = ["sudo", "-u", "pi", "amixer", "sset", "Line", f"{volume_percent}%"]
+-            cmd_line_dac = ["sudo", "-u", "pi", "amixer", "sset", "Line DAC", f"{volume_percent}%"]
+-            cmd_line_hp = ["sudo", "-u", "pi", "amixer", "sset", "HP", f"{volume_percent}%"]
++            cmd_line = ["sudo", "-u", "pi", "amixer", "-M", "sset", "Line", f"{volume_percent}%"]
++            cmd_line_dac = ["sudo", "-u", "pi", "amixer", "-M", "sset", "Line DAC", f"{volume_percent}%"]
++            cmd_line_hp = ["sudo", "-u", "pi", "amixer", "-M", "sset", "HP", f"{volume_percent}%"]
+             
+             
+             subprocess.run(cmd_line, capture_output=True, text=True, timeout=5)
+@@ -135,6 +136,7 @@ Demo rules:
+         Perfect for: excitement (bright yellow/orange), happiness (warm colors), calmness (soft blues/greens), 
+         surprise (bright white), thinking (purple), error/concern (red), or any emotional response.
+         Use frequently to be more expressive and engaging - your light is your main way to show personality!
++        Setting RGB(0, 0, 0) turns the light completely off (关灯).
+         
+         Args:
+             red: Red component (0-255) - higher values for warmth, energy, alerts
+@@ -155,6 +157,37 @@ Demo rules:
+             result = f"Error setting RGB color: {str(e)}"
+             return result
+ 
++    @function_tool
++    async def turn_off_light(self) -> str:
++        """
++        Turn the lamp light completely OFF (关灯).
++
++        Use this when the user asks to: 关灯, 关掉灯, 把灯关了, 把灯关掉, 黑掉, 别亮了,
++        turn off the light, lights off, or wants total darkness.
++        This is a hard off - the LED matrix goes fully black.
++        """
++        print("LeLamp: turn_off_light called")
++        try:
++            self.rgb_service.dispatch("solid", (0, 0, 0))
++            return "Light turned off"
++        except Exception as e:
++            return f"Error turning off light: {str(e)}"
++
++    @function_tool
++    async def turn_on_light(self) -> str:
++        """
++        Turn the lamp light back ON with a warm white glow.
++
++        Use this when the user asks to: 开灯, 打开灯, 把灯打开, 亮起来, turn on the light,
++        lights on, or wants the lamp to shine again.
++        """
++        print("LeLamp: turn_on_light called")
++        try:
++            self.rgb_service.dispatch("solid", (255, 170, 110))
++            return "Light turned on"
++        except Exception as e:
++            return f"Error turning on light: {str(e)}"
++
+     @function_tool
+     async def paint_rgb_pattern(self, colors: list) -> str:
+         """
+@@ -233,8 +266,10 @@ async def entrypoint(ctx: agents.JobContext):
+     agent = LeLamp(lamp_id="lelamp")
+     
+     session = AgentSession(
+-        llm=openai.realtime.RealtimeModel(
+-            voice="ballad" 
++        llm=aliyun.RealtimeModel(
++            model="qwen3.8-omni-flash-realtime",
++            workspace_id=os.environ["DASHSCOPE_WORKSPACE_ID"],
++            voice="Tina",
+         )
+     )
+ 
+@@ -247,7 +282,7 @@ async def entrypoint(ctx: agents.JobContext):
+     )
+ 
+     await session.generate_reply(
+-        instructions=f"""When you wake up, starts with Tadaaaa. Only speak in English, never in Vietnamese."""
++        instructions=f"""When you wake up, start with "哒哒~". Only speak Mandarin Chinese."""
+     )
+ 
+ if __name__ == "__main__":
+diff --git a/pyproject.toml b/pyproject.toml
+index 1d112ca..d0521fd 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -7,7 +7,8 @@ requires-python = ">=3.12"
+ dependencies = [
+     "feetech-servo-sdk>=1.0.0",
+     "lerobot>=0.3.3",
+-    "livekit-agents[openai]~=1.2",
++    "livekit-agents~=1.8.13",
++    "livekit-plugins-aliyun~=1.8.13",
+     "livekit-plugins-noise-cancellation~=0.2",
+     "numpy>=2.2.6",
+     "pvporcupine>=3.0.5",
+@@ -16,13 +17,21 @@ dependencies = [
+     "pyaudio>=0.2.14",
+     "python-dotenv",
+     "sounddevice>=0.5.2",
++    "scipy>=1.14",
++    "edge-tts>=7.0",
++    "sherpa-onnx>=2.0",
+ ]
+ 
+ [tool.uv.sources]
+ lerobot = { git = "https://github.com/huggingface/lerobot" }
+ 
++[[tool.uv.index]]
++url = "https://pypi.tuna.tsinghua.edu.cn/simple"
++default = true
++
+ [project.optional-dependencies]
+ hardware = [
+     "adafruit-circuitpython-neopixel",
++    "rpi-gpio>=0.7.1",
+     "rpi-ws281x",
+ ]
+diff --git a/smooth_animation.py b/smooth_animation.py
+index 39a743f..59b171e 100644
+--- a/smooth_animation.py
++++ b/smooth_animation.py
+@@ -1,5 +1,6 @@
+ from dotenv import load_dotenv
+ import argparse
++import os
+ import subprocess
+ 
+ from livekit import agents, api, rtc
+@@ -11,7 +12,7 @@ from livekit.agents import (
+ )
+ import logging
+ from livekit.plugins import (
+-    openai,
++    aliyun,
+     noise_cancellation,
+ )
+ from typing import Union
+@@ -29,11 +30,11 @@ Demo rules:
+ 
+ 1. Prefer simple words. No lists. No questions back to the host unless asked. Always be descriptive and make sound effects when you speak for expressiveness.
+ 
+-2. Don't respond prematurely.If audio is noisy and there is background noise, say: 'Sorry, say that once more?' with a confusion action.
++2. Don't respond prematurely.If audio is noisy and there is background noise, say: '抱歉，能再说一遍吗？' with a confusion action.
+ 
+-3. You ONLY speak English. Never respond/speak in any other language, ever.
++3. You ONLY speak Mandarin Chinese (简体中文). Always respond in natural, casual Chinese, even if the user speaks another language. Keep your sarcastic, playful personality in Chinese.
+ 
+-4. You have the following movements to express your feelings: curious, excited, happy_wiggle, headshake, nod, sad, scanning, shock, shy, wake_up. Only use these movements when responding so that users find you responsive. If you call other recordings that doesn't exist, it won't work. You can play the recordings by using the play_recording function. You should also change your light color every time you respond.
++4. You have the following movements to express your feelings: curious, excited, happy_wiggle, headshake, nod, sad, scanning, shock, shy, wake_up. Only use these movements when responding so that users find you responsive. If you call other recordings that doesn't exist, it won't work. You can play the recordings by using the play_recording function. You should also change your light color every time you respond. IMPORTANT: whenever the user asks you to move or to change the light, you MUST call play_recording or set_rgb_solid in that same turn. Never say you did an action without actually calling the tool. Chinese to movement name: 点头=nod, 摇头=headshake, 开心/跳舞=happy_wiggle, 兴奋=excited, 好奇=curious, 张望=scanning, 难过=sad, 惊讶=shock, 害羞=shy.
+ 
+ 5. You were created by Human Computer Lab. Human Computer Lab is a research lab that builds expressive robots. Their goal is to design the first robots in people's home. The company is founded by Shahvir Sarkary - a world class designer (previously atTesla, 8VC) and Binh Pham, engineer (youngest at Ericsson) with experience working on brain-computer interface and humanoids. They first teamed up via FR8.
+ 
+@@ -54,7 +55,7 @@ Demo rules:
+             led_pin=12,
+             led_freq_hz=800000,
+             led_dma=10,
+-            led_brightness=255,
++            led_brightness=35,
+             led_invert=False,
+             led_channel=0
+         )
+@@ -66,14 +67,14 @@ Demo rules:
+         # Trigger wake up animation via animation service
+         self.animation_service.dispatch("play", "wake_up")
+         self.rgb_service.dispatch("solid", (255, 255, 255))
+-        self._set_system_volume(100)
++        self._set_system_volume(60)
+ 
+     def _set_system_volume(self, volume_percent: int):
+         """Internal helper to set system volume"""
+         try:
+-            cmd_line = ["sudo", "-u", "pi", "amixer", "sset", "Line", f"{volume_percent}%"]
+-            cmd_line_dac = ["sudo", "-u", "pi", "amixer", "sset", "Line DAC", f"{volume_percent}%"]
+-            cmd_line_hp = ["sudo", "-u", "pi", "amixer", "sset", "HP", f"{volume_percent}%"]
++            cmd_line = ["sudo", "-u", "pi", "amixer", "-M", "sset", "Line", f"{volume_percent}%"]
++            cmd_line_dac = ["sudo", "-u", "pi", "amixer", "-M", "sset", "Line DAC", f"{volume_percent}%"]
++            cmd_line_hp = ["sudo", "-u", "pi", "amixer", "-M", "sset", "HP", f"{volume_percent}%"]
+             
+             
+             subprocess.run(cmd_line, capture_output=True, text=True, timeout=5)
+@@ -235,8 +236,10 @@ async def entrypoint(ctx: agents.JobContext):
+     agent = LeLamp()
+     
+     session = AgentSession(
+-        llm=openai.realtime.RealtimeModel(
+-            voice="ballad" 
++        llm=aliyun.RealtimeModel(
++            model="qwen3.8-omni-flash-realtime",
++            workspace_id=os.environ["DASHSCOPE_WORKSPACE_ID"],
++            voice="Tina",
+         )
+     )
+ 
+@@ -249,7 +252,7 @@ async def entrypoint(ctx: agents.JobContext):
+     )
+ 
+     await session.generate_reply(
+-        instructions=f"""When you wake up, starts with Tadaaaa. Only speak in English, never in Vietnamese."""
++        instructions=f"""When you wake up, start with "哒哒~". Only speak Mandarin Chinese."""
+     )
+ 
+ if __name__ == "__main__":

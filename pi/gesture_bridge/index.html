@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>bbGesture 手势可视化</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #121a2e;
+    --line: #2a3550;
+    --txt: #d7e0f0;
+    --dim: #7f8db0;
+    --accent: #22d3ee;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--txt);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Microsoft YaHei", sans-serif; }
+  #app { display: flex; flex-direction: column; height: 100%; }
+  header { display: flex; align-items: center; gap: 14px; padding: 10px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .5px; }
+  #connStatus { font-size: 12px; color: var(--dim); }
+  #connStatus.ok { color: var(--ok); }
+  #connStatus.err { color: var(--err); }
+  .spacer { flex: 1; }
+  select, input[type=text] { background: #1e2b47; color: var(--txt); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font: inherit; font-size: 13px; }
+  input[type=text] { width: 170px; }
+  input[type=text]:disabled, select:disabled { opacity: .5; }
+  button { background: #1e2b47; color: var(--txt); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 14px; cursor: pointer; font-size: 13px; }
+  button:hover { background: #26375a; }
+  button.primary { background: var(--accent); color: #06222b; border-color: transparent;
+    font-weight: 600; }
+  button.primary:hover { filter: brightness(1.1); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  #main { flex: 1; display: flex; min-height: 0; }
+  #canvasWrap { flex: 1; position: relative; min-width: 0; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #hint { position: absolute; left: 14px; bottom: 12px; font-size: 12px;
+    color: var(--dim); pointer-events: none; }
+  #dataWarn { position: absolute; left: 14px; top: 14px; font-size: 13px;
+    color: var(--warn); display: none; pointer-events: none; }
+  #gestureBanner { position: absolute; left: 50%; top: 18px; transform: translateX(-50%);
+    font-size: 26px; font-weight: 700; color: var(--accent);
+    text-shadow: 0 0 18px rgba(34, 211, 238, .45); opacity: 0; transition: opacity .25s;
+    pointer-events: none; white-space: nowrap; }
+  #gestureBanner.show { opacity: 1; }
+  aside { width: 288px; background: var(--panel); border-left: 1px solid var(--line);
+    padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--dim); margin: 0 0 8px; font-weight: 600; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13px; }
+  .kv .k { color: var(--dim); }
+  .kv .v { text-align: right; font-variant-numeric: tabular-nums; }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 11px; padding: 3px 9px; border-radius: 99px; background: #1b2740;
+    border: 1px solid var(--line); color: var(--dim); }
+  .badge.on { color: #06231a; background: var(--ok); border-color: transparent; font-weight: 600; }
+  .badge.bad { color: #2a1206; background: var(--err); border-color: transparent; font-weight: 600; }
+  #gestureLog { list-style: none; margin: 0; padding: 0; font-size: 12px; color: var(--dim); }
+  #gestureLog li { padding: 2px 0; border-bottom: 1px dashed #1d2942; }
+  #gestureLog li:last-child { border-bottom: none; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 13px; }
+  label.tog { display: flex; align-items: center; gap: 7px; cursor: pointer; font-size: 13px; }
+  .btns { display: flex; flex-direction: column; gap: 8px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>bbGesture 手势可视化</h1>
+    <span id="connStatus">未连接</span>
+    <div class="spacer"></div>
+    <select id="connMode" title="连接方式">
+      <option value="serial">USB 串口</option>
+      <option value="wifi">Wi-Fi（树莓派）</option>
+    </select>
+    <input id="wifiAddr" type="text" placeholder="raspberrypi.local:8765" spellcheck="false">
+    <button id="connectBtn" class="primary">连接 ESP32</button>
+  </header>
+  <div id="main">
+    <div id="canvasWrap">
+      <canvas id="view"></canvas>
+      <div id="dataWarn">等待坐标数据…（确认已烧录 runtime 且校准完成）</div>
+      <div id="gestureBanner"></div>
+      <div id="hint">拖拽旋转 · 滚轮缩放</div>
+    </div>
+    <aside>
+      <section>
+        <h2>串口状态</h2>
+        <div class="kv">
+          <span class="k">设备</span><span class="v" id="portName">-</span>
+          <span class="k">帧率</span><span class="v" id="fps">-</span>
+          <span class="k">SystemInfo</span><span class="v" id="sysInfo">-</span>
+        </div>
+        <div class="badges" style="margin-top:8px">
+          <span class="badge" id="bDsp">DSP</span>
+          <span class="badge" id="bClip">Clip</span>
+          <span class="badge" id="bNoise">Noise</span>
+          <span class="badge" id="bPos">Position</span>
+        </div>
+      </section>
+      <section>
+        <h2>当前位置</h2>
+        <div class="kv">
+          <span class="k">X</span><span class="v" id="posX">-</span>
+          <span class="k">Y</span><span class="v" id="posY">-</span>
+          <span class="k">Z</span><span class="v" id="posZ">-</span>
+          <span class="k">更新于</span><span class="v" id="posAge">-</span>
+        </div>
+      </section>
+      <section>
+        <h2>最近手势</h2>
+        <div class="kv"><span class="k">当前</span><span class="v" id="curGesture">-</span></div>
+        <ul id="gestureLog"></ul>
+      </section>
+      <section>
+        <h2>轨迹</h2>
+        <div class="row"><span>渐消时间</span><span id="fadeVal">0.50 s</span></div>
+        <input type="range" id="fade" min="0.1" max="2" step="0.05" value="0.5">
+        <div class="btns">
+          <button id="clearTrail">清空轨迹</button>
+          <button id="resetView">复位视角</button>
+        </div>
+      </section>
+    </aside>
+  </div>
+</div>
+<script>
+"use strict";
+
+/* ============ 画布 ============ */
+const canvas = document.getElementById("view");
+const ctx = canvas.getContext("2d");
+let W = 0, H = 0;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const r = canvas.getBoundingClientRect();
+  W = r.width;
+  H = r.height;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+/* ============ 空间参数（mm） ============ */
+const BOARD_W = 90;      // 感应面长边
+const BOARD_D = 50;      // 感应面短边
+const SENSE_H = 300;     // Z 高度（近似最大值）
+const RAW_MAX = 65535;   // MGC3130 16 位原始坐标
+
+let yaw = 0.5, zoom = 1;
+let dragging = false, lastX = 0, lastY = 0;
+
+/* ============ 数据 ============ */
+let points = [];         // {x,y,z,t}
+let lastPush = 0;
+let current = null;      // {x,y,z,rawX,rawY,rawZ,t}
+let status = { frames: 0, fps: 0, sysInfo: null, dsp: 0, clip: 0, noise: 0, posValid: 0 };
+let lastGesture = null, lastGestureAt = 0;
+let gestureLog = [];
+let connected = false;
+
+function mmFromRaw(v, span) {
+  return Math.max(0, Math.min(span, (v / RAW_MAX) * span));
+}
+
+/* ============ 串口解析 ============ */
+const GESTURES = [
+  "Flick Left to Right", "Flick Right to Left",
+  "Flick Down to Up", "Flick Up to Down",
+  "Circle clockwise", "Circle counterclockwise"
+];
+
+function handleLine(line) {
+  if (!line) return;
+  const pos = line.match(/^X:\s*([\d.]+)\s+Y:\s*([\d.]+)\s+Z:\s*([\d.]+)/);
+  if (pos) {
+    const rx = +pos[1], ry = +pos[2], rz = +pos[3];
+    const now = performance.now();
+    current = {
+      x: mmFromRaw(rx, BOARD_W), y: mmFromRaw(ry, BOARD_D), z: mmFromRaw(rz, SENSE_H),
+      rawX: rx, rawY: ry, rawZ: rz, t: now
+    };
+    pushTrail(current);
+    return;
+  }
+  const st = line.match(
+    /^MGC stream: frames=(\d+)\s*\(\+(\d+)\/s\), SystemInfo=0x([0-9A-Fa-f]+), DSP=(\d), Clipping=(\d), Noise=(\d), PositionValid=(\d)/
+  );
+  if (st) {
+    status.frames = +st[1];
+    status.fps = +st[2];
+    status.sysInfo = parseInt(st[3], 16);
+    status.dsp = +st[4];
+    status.clip = +st[5];
+    status.noise = +st[6];
+    status.posValid = +st[7];
+    return;
+  }
+  if (GESTURES.includes(line)) {
+    const now = performance.now();
+    lastGesture = line;
+    lastGestureAt = now;
+    gestureLog.unshift({ text: line, t: now });
+    if (gestureLog.length > 12) gestureLog.pop();
+  }
+}
+
+function pushTrail(p) {
+  const now = p.t;
+  if (now - lastPush < 30) return;
+  lastPush = now;
+  const last = points[points.length - 1];
+  if (last && now - last.t < 150) {
+    const dx = p.x - last.x, dy = p.y - last.y, dz = p.z - last.z;
+    if (dx * dx + dy * dy + dz * dz < 1.2) return;
+  }
+  points.push({ x: p.x, y: p.y, z: p.z, t: now });
+}
+
+/* ============ Web Serial ============ */
+let port = null, reader = null;
+const connectBtn = document.getElementById("connectBtn");
+const connStatus = document.getElementById("connStatus");
+
+function setConn(txt, cls) {
+  connStatus.textContent = txt;
+  connStatus.className = cls || "";
+}
+
+/* ============ Wi-Fi（树莓派 pi_bridge.py，SSE） ============ */
+const connMode = document.getElementById("connMode");
+const wifiAddr = document.getElementById("wifiAddr");
+let es = null;
+
+wifiAddr.value = localStorage.getItem("bbg.wifiAddr") ||
+  (location.protocol.startsWith("http") && location.port === "8765" ? location.host : "raspberrypi.local:8765");
+connMode.value = localStorage.getItem("bbg.connMode") ||
+  (location.port === "8765" ? "wifi" : "serial");
+function syncMode() {
+  wifiAddr.style.display = connMode.value === "wifi" ? "" : "none";
+  localStorage.setItem("bbg.connMode", connMode.value);
+}
+connMode.addEventListener("change", syncMode);
+syncMode();
+
+function setConnectedUi(on) {
+  connected = on;
+  connectBtn.textContent = on ? "断开" : "连接 ESP32";
+  connMode.disabled = on;
+  wifiAddr.disabled = on;
+}
+
+function connectWifi() {
+  let addr = wifiAddr.value.trim() || wifiAddr.placeholder;
+  localStorage.setItem("bbg.wifiAddr", addr);
+  if (!/^https?:\/\//.test(addr)) addr = "http://" + addr;
+  if (!/:\d+(\/|$)/.test(addr.replace(/^https?:\/\//, ""))) addr += ":8765";
+  const url = addr.replace(/\/+$/, "") + "/events";
+  setConn("正在连接 " + url + " …", "");
+  document.getElementById("portName").textContent = url.replace(/^https?:\/\//, "");
+  es = new EventSource(url);
+  setConnectedUi(true);
+  es.onopen = () => setConn("已连接 · Wi-Fi", "ok");
+  es.onmessage = ev => {
+    const line = ev.data.trim();
+    if (line.startsWith("# bridge:")) {
+      setConn("树莓派" + line.slice(9), line.includes("error") ? "err" : "ok");
+      return;
+    }
+    handleLine(line);
+  };
+  es.onerror = () => {
+    // EventSource 会自动重连；这里只更新状态
+    if (es) setConn("Wi-Fi 连接中断，正在重连…", "err");
+  };
+}
+
+function disconnectWifi() {
+  if (es) { es.close(); es = null; }
+  setConn("未连接", "");
+  setConnectedUi(false);
+}
+
+connectBtn.addEventListener("click", async () => {
+  if (es) { disconnectWifi(); return; }
+  if (port) { await disconnect(); return; }
+  if (connMode.value === "wifi") { connectWifi(); return; }
+  if (!navigator.serial) {
+    setConn("浏览器不支持 Web Serial，请用 Chrome / Edge", "err");
+    return;
+  }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    const info = port.getInfo();
+    const name = info.usbProductName ||
+      "USB 0x" + (info.usbVendorId || 0).toString(16).padStart(4, "0");
+    document.getElementById("portName").textContent = name || "Serial";
+    setConn("已连接 · 115200", "ok");
+    setConnectedUi(true);
+    readLoop();
+  } catch (e) {
+    if (e && e.name === "NotFoundError") {
+      // 用户取消了端口选择
+    } else {
+      setConn("连接失败: " + (e && e.message ? e.message : e), "err");
+      console.error(e);
+    }
+    port = null;
+    connected = false;
+  }
+});
+
+async function disconnect() {
+  connected = false;
+  try { if (reader) await reader.cancel(); } catch (e) {}
+  try { if (port) await port.close(); } catch (e) {}
+  reader = null;
+  port = null;
+  setConn("未连接", "");
+  setConnectedUi(false);
+}
+
+async function readLoop() {
+  const decoder = new TextDecoder();
+  let buf = "";
+  try {
+    while (port && port.readable) {
+      reader = port.readable.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) {
+            buf += decoder.decode(value, { stream: true });
+            let i;
+            while ((i = buf.indexOf("\n")) >= 0) {
+              const line = buf.slice(0, i).trim();
+              buf = buf.slice(i + 1);
+              handleLine(line);
+            }
+          }
+        }
+      } catch (e) {
+        console.error("serial read error", e);
+      } finally {
+        reader.releaseLock();
+        reader = null;
+      }
+    }
+  } catch (e) {
+    console.error(e);
+  } finally {
+    if (port) { try { await port.close(); } catch (e) {} port = null; }
+    setConn("串口已断开", "err");
+    setConnectedUi(false);
+  }
+}
+
+/* ============ 控件 ============ */
+let fadeSec = 0.5;
+const fadeSlider = document.getElementById("fade");
+const fadeVal = document.getElementById("fadeVal");
+fadeSlider.addEventListener("input", () => {
+  fadeSec = parseFloat(fadeSlider.value);
+  fadeVal.textContent = fadeSec.toFixed(2) + " s";
+});
+document.getElementById("clearTrail").addEventListener("click", () => { points.length = 0; });
+document.getElementById("resetView").addEventListener("click", () => {
+  yaw = 0.5; zoom = 1;
+});
+
+canvas.addEventListener("pointerdown", e => {
+  dragging = true;
+  lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  yaw += dx * 0.008;
+});
+const endDrag = () => { dragging = false; };
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  zoom *= (e.deltaY > 0) ? 0.9 : 1.1;
+  zoom = Math.max(0.25, Math.min(6, zoom));
+}, { passive: false });
+
+/* ============ 3D 投影 ============ */
+// Z 轴始终朝上：固定俯仰角，拖拽只绕 Z 轴旋转水平方位角。
+const ELEVATION = 0.45;
+function toScreen(x, y, z) {
+  // X 轴反向：以板中心为轴镜像 X，保持 Y/Z 方向不变
+  const px = BOARD_W / 2 - x, py = y - BOARD_D / 2, pz = z - SENSE_H / 2;
+  const cY = Math.cos(yaw), sY = Math.sin(yaw);
+  const xr = px * cY + py * sY;
+  const yr = -px * sY + py * cY;
+  const zr = pz;
+  const cE = Math.cos(ELEVATION), sE = Math.sin(ELEVATION);
+  const y2 = -yr * cE + zr * sE;
+  const x2 = xr;
+  const scale = Math.min(W, H) * 0.004 * zoom;
+  return { x: W / 2 + x2 * scale, y: H / 2 - y2 * scale, depth: zr };
+}
+
+function trailAlpha(ageSec) {
+  const hold = fadeSec * 0.3;
+  const fade = fadeSec * 0.7;
+  if (ageSec <= hold) return 1;
+  return Math.max(0, 1 - (ageSec - hold) / fade);
+}
+
+function draw(now) {
+  ctx.clearRect(0, 0, W, H);
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0a1022");
+  g.addColorStop(1, "#0d1526");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  const P = (x, y, z) => toScreen(x, y, z);
+
+  /* 底面（感应面） */
+  const f0 = P(0, 0, 0), f1 = P(BOARD_W, 0, 0),
+        f2 = P(BOARD_W, BOARD_D, 0), f3 = P(0, BOARD_D, 0);
+  ctx.beginPath();
+  ctx.moveTo(f0.x, f0.y); ctx.lineTo(f1.x, f1.y); ctx.lineTo(f2.x, f2.y);
+  ctx.lineTo(f3.x, f3.y); ctx.closePath();
+  ctx.fillStyle = "rgba(80,130,255,0.06)";
+  ctx.fill();
+
+  /* 网格 10mm */
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(120,150,200,0.16)";
+  for (let gx = 0; gx <= BOARD_W; gx += 10) {
+    const a = P(gx, 0, 0), b = P(gx, BOARD_D, 0);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+  for (let gy = 0; gy <= BOARD_D; gy += 10) {
+    const a = P(0, gy, 0), b = P(BOARD_W, gy, 0);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+
+  /* 感应空间边框 */
+  const C = [
+    P(0,0,0), P(BOARD_W,0,0), P(BOARD_W,BOARD_D,0), P(0,BOARD_D,0),
+    P(0,0,SENSE_H), P(BOARD_W,0,SENSE_H), P(BOARD_W,BOARD_D,SENSE_H), P(0,BOARD_D,SENSE_H)
+  ];
+  const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+  const styles = { bottom: "rgba(150,180,230,0.38)", top: "rgba(150,180,230,0.16)",
+                  vert: "rgba(150,180,230,0.14)" };
+  for (const [a, b] of edges) {
+    const style = (a < 4 && b < 4) ? styles.bottom :
+                  (a >= 4 && b >= 4) ? styles.top : styles.vert;
+    ctx.strokeStyle = style;
+    ctx.beginPath();
+    ctx.moveTo(C[a].x, C[a].y);
+    ctx.lineTo(C[b].x, C[b].y);
+    ctx.stroke();
+  }
+
+  /* 轨迹（0.5 秒渐消） */
+  for (let i = 1; i < points.length; i++) {
+    const p0 = points[i - 1], p1 = points[i];
+    const age = (now - (p0.t + p1.t) / 2) / 1000;
+    const a = trailAlpha(age);
+    if (a <= 0.02) continue;
+    const s0 = P(p0.x, p0.y, p0.z), s1 = P(p1.x, p1.y, p1.z);
+    ctx.strokeStyle = "rgba(34,211,238," + a.toFixed(3) + ")";
+    ctx.lineWidth = 1.5 + 2.5 * a;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(s0.x, s0.y);
+    ctx.lineTo(s1.x, s1.y);
+    ctx.stroke();
+  }
+
+  /* 当前点 */
+  if (current) {
+    const stale = (now - current.t) / 1000;
+    const a = stale > 0.5 ? 0.22 : 1;
+    const s = P(current.x, current.y, current.z);
+    const floor = P(current.x, current.y, 0);
+
+    /* 到地面的投影虚线 */
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = "rgba(148,197,255," + (0.30 * a).toFixed(3) + ")";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(floor.x, floor.y); ctx.stroke();
+    ctx.setLineDash([]);
+
+    /* 地面落点 */
+    ctx.fillStyle = "rgba(148,197,255," + (0.5 * a).toFixed(3) + ")";
+    ctx.beginPath();
+    ctx.ellipse(floor.x, floor.y, 3 * zoom, 1.6 * zoom, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    /* 发光圆点 */
+    const r = Math.min(14, 5 + 3 * zoom);
+    const glow = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, r * 3);
+    glow.addColorStop(0, "rgba(52,211,153," + (0.85 * a).toFixed(3) + ")");
+    glow.addColorStop(0.35, "rgba(52,211,153," + (0.35 * a).toFixed(3) + ")");
+    glow.addColorStop(1, "rgba(52,211,153,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, r * 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "rgba(200,255,235," + a.toFixed(3) + ")";
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, Math.max(2.5, r * 0.55), 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  /* 坐标轴 */
+  const O = P(0, 0, 0);
+  arrow(O, P(BOARD_W, 0, 0), "rgba(248,113,113,0.85)", "X 90mm");
+  arrow(O, P(0, BOARD_D, 0), "rgba(74,222,128,0.85)", "Y 50mm");
+  arrow(O, P(0, 0, SENSE_H), "rgba(96,165,250,0.85)", "Z 300mm");
+}
+
+function arrow(p0, p1, color, label) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.stroke();
+  const ang = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+  const len = 7;
+  ctx.beginPath();
+  ctx.moveTo(p1.x, p1.y);
+  ctx.lineTo(p1.x - len * Math.cos(ang - 0.42), p1.y - len * Math.sin(ang - 0.42));
+  ctx.moveTo(p1.x, p1.y);
+  ctx.lineTo(p1.x - len * Math.cos(ang + 0.42), p1.y - len * Math.sin(ang + 0.42));
+  ctx.stroke();
+  if (label) {
+    ctx.fillStyle = "rgba(220,230,245,0.92)";
+    ctx.font = "12px -apple-system, 'PingFang SC', sans-serif";
+    ctx.fillText(label, p1.x + 9 - label.length * 3, p1.y - 8);
+  }
+}
+
+/* ============ 面板更新 ============ */
+function setBadge(id, on, bad) {
+  const el = document.getElementById(id);
+  el.classList.toggle("on", !!on && !bad);
+  el.classList.toggle("bad", !!on && !!bad);
+}
+
+let lastLogKey = "";
+function updateLog() {
+  const key = (gestureLog[0] ? gestureLog[0].text + gestureLog[0].t : "") + "|" + gestureLog.length;
+  if (key === lastLogKey) return;
+  lastLogKey = key;
+  const ul = document.getElementById("gestureLog");
+  ul.innerHTML = "";
+  for (const g of gestureLog) {
+    const li = document.createElement("li");
+    const d = new Date(g.t);
+    li.textContent = d.toLocaleTimeString("zh-CN", { hour12: false }) + "  " + g.text;
+    ul.appendChild(li);
+  }
+}
+
+function updatePanel(now) {
+  if (status.sysInfo != null) {
+    document.getElementById("sysInfo").textContent =
+      "0x" + status.sysInfo.toString(16).toUpperCase().padStart(2, "0");
+    document.getElementById("fps").textContent = status.fps + " 帧/s";
+    setBadge("bDsp", !!status.dsp, false);
+    setBadge("bClip", !!status.clip, true);
+    setBadge("bNoise", !!status.noise, true);
+    setBadge("bPos", !!status.posValid, false);
+  }
+  if (current) {
+    const age = (now - current.t) / 1000;
+    document.getElementById("posX").textContent =
+      current.rawX.toFixed(0) + "  (" + current.x.toFixed(1) + " mm)";
+    document.getElementById("posY").textContent =
+      current.rawY.toFixed(0) + "  (" + current.y.toFixed(1) + " mm)";
+    document.getElementById("posZ").textContent =
+      current.rawZ.toFixed(0) + "  (" + current.z.toFixed(1) + " mm)";
+    document.getElementById("posAge").textContent = age.toFixed(1) + " s";
+  }
+  document.getElementById("curGesture").textContent = lastGesture || "-";
+  updateLog();
+
+  const warn = document.getElementById("dataWarn");
+  if (connected && (!current || now - current.t > 2000)) {
+    warn.style.display = "block";
+  } else {
+    warn.style.display = "none";
+  }
+
+  const banner = document.getElementById("gestureBanner");
+  if (lastGesture && now - lastGestureAt < 1600) {
+    banner.textContent = lastGesture;
+    banner.classList.add("show");
+  } else {
+    banner.classList.remove("show");
+  }
+}
+
+/* ============ 主循环 ============ */
+function frame(now) {
+  requestAnimationFrame(frame);
+  const cut = now - fadeSec * 1000 - 100;
+  while (points.length && points[0].t < cut) points.shift();
+  draw(now);
+  updatePanel(now);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

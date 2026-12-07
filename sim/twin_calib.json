@@ -1,0 +1,32 @@
+{
+  "base_yaw": {
+    "sign": -1,
+    "zero": -0.3,
+    "k": 0.9299,
+    "ref_deg": 17.7
+  },
+  "base_pitch": {
+    "sign": -1,
+    "zero": 2,
+    "k": 0.8481,
+    "ref_deg": -22
+  },
+  "elbow_pitch": {
+    "sign": -1,
+    "zero": 40.8,
+    "k": 1.005,
+    "ref_deg": 20.7
+  },
+  "wrist_roll": {
+    "sign": -1,
+    "zero": -0.2,
+    "k": 0.9738,
+    "ref_deg": 36.8
+  },
+  "wrist_pitch": {
+    "sign": 1,
+    "zero": 73.5,
+    "k": 1.0824,
+    "ref_deg": 36.5
+  }
+}

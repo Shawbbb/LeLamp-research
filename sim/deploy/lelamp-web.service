@@ -1,0 +1,15 @@
+[Unit]
+Description=LeLamp web panel (twin_server.py on :8090)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/sim
+ExecStart=/usr/bin/python3 /home/pi/sim/twin_server.py --pi 127.0.0.1 --bind 0.0.0.0 --port 8090
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

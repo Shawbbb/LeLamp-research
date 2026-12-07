@@ -1,0 +1,20 @@
+[Unit]
+Description=LeLamp gesture target stream (gesture_position.py, parallel mode)
+Requires=lelamp-gesture-bridge.service
+After=lelamp-gesture-bridge.service
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/lelamp_runtime
+# No --autostart: it comes up idle and never opens the servo port by itself. In gesture mode it
+# only computes the hand target and publishes it on :8004; main_agent.py, which owns the arm,
+# follows it (Motion.track_head), so voice and gesture run at the same time.
+ExecStart=/home/pi/lelamp_runtime/.venv/bin/python -u /home/pi/gesture_bridge/gesture_position.py --publish 8003 --pose-port 8004
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

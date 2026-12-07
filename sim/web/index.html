@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>LeLamp 舵机跟踪模拟</title>
+<style>
+  :root { color-scheme: dark; font: 13px -apple-system, "PingFang SC", sans-serif; }
+  body { margin: 0; display: grid; grid-template-columns: 1fr 380px; height: 100vh; background: #15171a; color: #ddd; }
+  #view { position: relative; }
+  #view canvas { display: block; }
+  #hud { position: absolute; left: 12px; top: 10px; line-height: 1.6; background: #000a; padding: 6px 10px; border-radius: 6px; }
+  #side { overflow-y: auto; padding: 12px; border-left: 1px solid #2a2d31; background: #1b1d21; }
+  #side img { width: 100%; border-radius: 6px; background: #000; aspect-ratio: 4/3; }
+  h3 { margin: 14px 0 6px; font-size: 13px; color: #9ab; font-weight: 600; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 4px 0; }
+  button, select { background: #2a2e34; color: #ddd; border: 1px solid #3a3f46; border-radius: 5px; padding: 4px 9px; cursor: pointer; }
+  button.on { background: #2f6feb; border-color: #2f6feb; color: #fff; }
+  .joint { display: grid; grid-template-columns: 82px 1fr 44px; gap: 6px; align-items: center; margin: 3px 0; }
+  .bar { position: relative; height: 14px; background: #262a30; border-radius: 3px; }
+  .bar i { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px; }
+  .bar .cmd { background: #f0b429; }
+  .bar .sim { background: #3fb950; }
+  .bar .pi { background: #58a6ff; height: 50%; top: 50%; }
+  .joint input { grid-column: 2 / 3; width: 100%; margin: 0; }
+  .legend i { display: inline-block; width: 10px; height: 10px; margin: 0 3px 0 8px; vertical-align: -1px; }
+  .ok { color: #3fb950; } .bad { color: #f85149; }
+  small { color: #889; }
+</style>
+<script type="importmap">{ "imports": { "three": "./vendor/three.module.js" } }</script>
+</head>
+<body>
+<div id="view"><div id="hud">加载模型…</div></div>
+<div id="side">
+  <img id="video" src="/video" alt="video">
+  <div class="row" id="stats"></div>
+
+  <h3>控制</h3>
+  <div class="row">
+    跟踪模式
+    <button data-mode="follow">跟随手</button>
+    <button data-mode="center">居中（v0.1）</button>
+  </div>
+  <div class="row">
+    <button id="enable">手势控制：开</button>
+    <button id="home">回到 home</button>
+  </div>
+  <div class="row">
+    模型显示
+    <select id="show">
+      <option value="sim">本地模拟（限速后）</option>
+      <option value="pi">树莓派回报</option>
+      <option value="cmd">原始指令（未限速）</option>
+    </select>
+  </div>
+
+  <h3>关节 <span class="legend"><i style="background:#f0b429"></i>指令<i style="background:#3fb950"></i>模拟<i style="background:#58a6ff"></i>树莓派</span></h3>
+  <div id="joints"></div>
+  <small>拖动滑块会暂停手势控制，直接给该关节发目标。</small>
+
+  <h3>播放官方动作</h3>
+  <div class="row">
+    <select id="rec"></select>
+    <button id="play">播放</button>
+    <button id="stop">停止</button>
+  </div>
+  <small>来自 lelamp_runtime/lelamp/recordings，30 fps，经同一套限速发送到模拟和树莓派。</small>
+
+  <h3>模型标定</h3>
+  <div id="calib"></div>
+  <small>STEP 里的装配姿态被当作 home 姿态；单位换算为每 1 个 RANGE_M100_100 单位对应的角度，方向不对时点 ±。</small>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/OrbitControls.js';
+
+const JOINTS = ['base_yaw', 'base_pitch', 'elbow_pitch', 'wrist_roll', 'wrist_pitch'];
+const LIMITS = { base_yaw: [-65, 88], base_pitch: [-90, -6], elbow_pitch: [9, 100], wrist_roll: [-87, 82], wrist_pitch: [-37, 85] };
+const HOME = { base_yaw: 29.1, base_pitch: -44.7, elbow_pitch: 82.8, wrist_roll: 5.4, wrist_pitch: 3.1 };
+
+// Parts of Robot.step per link. Servo bodies ride on the parent link, the driven horn on the child.
+// [drive horn, idler horn] of each servo give the joint axis (idler -> drive) and the pivot (midpoint).
+const SERVO = {
+  base_yaw:    { horns: [22, 23], body: [18, 19, 20, 21, 24, 25] },
+  base_pitch:  { horns: [30, 28], body: [26, 27, 29, 31, 32, 33] },
+  elbow_pitch: { horns: [43, 49], body: [44, 45, 46, 47, 48, 50] },
+  wrist_roll:  { horns: [10, 16], body: [11, 12, 13, 14, 15, 17] },
+  wrist_pitch: { horns: [40, 35], body: [36, 37, 38, 39, 41, 42] },
+};
+const LINKS = {
+  base:        [0, 34, ...SERVO.base_yaw.body, 23],
+  base_yaw:    [5, 22, ...SERVO.base_pitch.body, 28],
+  base_pitch:  [8, 30, ...SERVO.elbow_pitch.body, 49],
+  elbow_pitch: [9, 43, ...SERVO.wrist_roll.body, 16],
+  wrist_roll:  [1, 10, ...SERVO.wrist_pitch.body, 35],
+  wrist_pitch: [6, 7, 40],
+};
+const HIDDEN = [2, 3, 4];   // x/y/z axis markers in the STEP
+
+const calib = JSON.parse(localStorage.getItem('lelamp-calib') || 'null') ||
+  Object.fromEntries(JOINTS.map((j) => [j, { sign: 1, deg: 1.0 }]));
+
+// ---------------------------------------------------------------- scene
+const view = document.getElementById('view');
+const hud = document.getElementById('hud');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+view.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x15171a);
+const camera = new THREE.PerspectiveCamera(40, 1, 1, 5000);
+camera.position.set(520, 380, 520);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 170, 0);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(300, 600, 400);
+scene.add(sun);
+const grid = new THREE.GridHelper(800, 16, 0x444a52, 0x2a2e34);
+scene.add(grid);
+
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+const pivots = {};
+const root = new THREE.Group();
+root.rotation.x = -Math.PI / 2;           // STEP is Z-up
+scene.add(root);
+
+function centerOf(part) {
+  const p = part.pos, mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9];
+  for (let i = 0; i < p.length; i += 3) for (let a = 0; a < 3; a++) {
+    mn[a] = Math.min(mn[a], p[i + a]); mx[a] = Math.max(mx[a], p[i + a]);
+  }
+  return new THREE.Vector3((mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2);
+}
+
+function meshOf(part) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(part.pos, 3));
+  g.setIndex(part.idx);
+  g.computeVertexNormals();
+  const c = part.color || [0.5, 0.5, 0.5];
+  const dark = Math.max(...c) < 0.1;
+  const m = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(...(dark ? [0.16, 0.17, 0.19] : c)),
+    metalness: c[0] > 0.8 ? 0.8 : 0.1, roughness: c[0] > 0.8 ? 0.35 : 0.7,
+    side: THREE.DoubleSide,
+  });
+  if (part.name === 'Diffuser') {
+    m.color.set(0xfff1c8); m.emissive = new THREE.Color(0xffd27a); m.emissiveIntensity = 0.6;
+  }
+  return new THREE.Mesh(g, m);
+}
+
+const data = await (await fetch('robot_meshes.json')).json();
+const parts = data.parts;
+
+let parentInner = root;
+for (const p of LINKS.base) if (!HIDDEN.includes(p)) root.add(meshOf(parts[p]));
+for (const j of JOINTS) {
+  const [drive, idler] = SERVO[j].horns.map((i) => centerOf(parts[i]));
+  const axis = drive.clone().sub(idler).normalize();
+  const c = drive.clone().add(idler).multiplyScalar(0.5);
+  const pivot = new THREE.Group();
+  pivot.position.copy(c);
+  const inner = new THREE.Group();
+  inner.position.copy(c).negate();
+  pivot.add(inner);
+  parentInner.add(pivot);
+  for (const p of LINKS[j]) inner.add(meshOf(parts[p]));
+  pivots[j] = { pivot, axis };
+  parentInner = inner;
+}
+
+function applyPose(q) {
+  for (const j of JOINTS) {
+    const { sign, deg } = calib[j];
+    const a = THREE.MathUtils.degToRad(sign * deg * ((q?.[j] ?? HOME[j]) - HOME[j]));
+    pivots[j].pivot.quaternion.setFromAxisAngle(pivots[j].axis, a);
+  }
+}
+
+// ---------------------------------------------------------------- panel
+const post = (body) => fetch('/', { method: 'POST', body: JSON.stringify(body) });
+const jointsEl = document.getElementById('joints');
+const rows = {};
+const pct = (j, v) => ((v - LIMITS[j][0]) / (LIMITS[j][1] - LIMITS[j][0]) * 100).toFixed(1) + '%';
+for (const j of JOINTS) {
+  const r = document.createElement('div');
+  r.className = 'joint';
+  r.innerHTML = `<span>${j}</span><div class="bar"><i class="cmd"></i><i class="sim"></i><i class="pi"></i></div><b>0</b>
+    <span></span><input type="range" min="${LIMITS[j][0]}" max="${LIMITS[j][1]}" step="0.5" value="${HOME[j]}"><span></span>`;
+  jointsEl.appendChild(r);
+  const slider = r.querySelector('input');
+  slider.addEventListener('input', () => {
+    setEnabled(false);
+    post({ q: { [j]: +slider.value } });
+  });
+  rows[j] = { cmd: r.querySelector('.cmd'), sim: r.querySelector('.sim'), pi: r.querySelector('.pi'), val: r.querySelector('b'), slider };
+}
+
+const calibEl = document.getElementById('calib');
+for (const j of JOINTS) {
+  const r = document.createElement('div');
+  r.className = 'row';
+  r.innerHTML = `<span style="width:82px">${j}</span><button>±</button>
+    <input type="number" step="0.1" min="0.1" max="3" value="${calib[j].deg}" style="width:60px"> °/单位`;
+  const [btn, num] = [r.querySelector('button'), r.querySelector('input')];
+  btn.textContent = calib[j].sign > 0 ? '+' : '−';
+  btn.onclick = () => { calib[j].sign *= -1; btn.textContent = calib[j].sign > 0 ? '+' : '−'; save(); };
+  num.onchange = () => { calib[j].deg = +num.value; save(); };
+  calibEl.appendChild(r);
+}
+function save() { localStorage.setItem('lelamp-calib', JSON.stringify(calib)); }
+
+let enabled = true;
+const enableBtn = document.getElementById('enable');
+function setEnabled(v) {
+  enabled = v;
+  enableBtn.textContent = '手势控制：' + (v ? '开' : '关');
+  enableBtn.classList.toggle('on', v);
+  post({ enabled: v });
+}
+enableBtn.onclick = () => setEnabled(!enabled);
+document.getElementById('home').onclick = () => post({ home: true });
+document.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => post({ mode: b.dataset.mode })));
+
+// recordings
+const recSel = document.getElementById('rec');
+for (const n of await (await fetch('/recordings')).json()) recSel.add(new Option(n, n));
+recSel.value = 'nod';
+let playing = null;
+document.getElementById('play').onclick = async () => {
+  stopPlay();
+  const text = await (await fetch(`/recordings/${recSel.value}.csv`)).text();
+  const [head, ...lines] = text.trim().split('\n');
+  const cols = head.split(',');
+  const frames = lines.map((l) => {
+    const v = l.split(','); const q = {};
+    cols.forEach((c, i) => { if (c.endsWith('.pos')) q[c.slice(0, -4)] = +v[i]; });
+    return q;
+  });
+  setEnabled(false);
+  let i = 0;
+  playing = setInterval(() => {
+    if (i >= frames.length) return stopPlay();
+    post({ q: frames[i++] });
+  }, 1000 / 30);
+};
+function stopPlay() { if (playing) clearInterval(playing); playing = null; }
+document.getElementById('stop').onclick = stopPlay;
+
+// ---------------------------------------------------------------- live state
+let st = null;
+const showSel = document.getElementById('show');
+const statsEl = document.getElementById('stats');
+new EventSource('/events').onmessage = (e) => {
+  st = JSON.parse(e.data);
+  document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === st.mode));
+  if (st.enabled !== enabled) { enabled = st.enabled; enableBtn.textContent = '手势控制：' + (enabled ? '开' : '关'); enableBtn.classList.toggle('on', enabled); }
+  for (const j of JOINTS) {
+    const r = rows[j];
+    r.cmd.style.left = pct(j, st.cmd[j]);
+    r.sim.style.left = pct(j, st.sim[j]);
+    r.pi.style.display = st.pi ? '' : 'none';
+    if (st.pi) r.pi.style.left = pct(j, st.pi[j]);
+    r.val.textContent = st.sim[j].toFixed(1);
+    if (enabled || playing) r.slider.value = st.sim[j];
+  }
+  statsEl.innerHTML =
+    `视觉 <b>${st.vision_fps.toFixed(1)}</b> fps · 推理 <b>${st.infer_ms.toFixed(0)}</b> ms · ` +
+    `树莓派 <b class="${st.pi_connected ? 'ok' : 'bad'}">${st.pi_connected ? '已连接' : '未连接'}</b>` +
+    (st.rtt_ms != null && st.pi_connected ? ` · 往返 <b>${st.rtt_ms.toFixed(0)}</b> ms` : '') +
+    ` · ${st.hand ? '<span class="ok">检测到手</span>' : '无手'}${st.pinch ? ' · 捏合' : ''}`;
+};
+
+hud.innerHTML = '拖动旋转 · 滚轮缩放 · 右键平移<br>模型：Robot.step（51 个零件，5 个舵机）';
+renderer.setAnimationLoop(() => {
+  if (st) applyPose(showSel.value === 'pi' ? (st.pi || st.sim) : st[showSel.value]);
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
