@@ -178,7 +178,7 @@ audio_test.py             Mac 上测树莓派麦克风/扬声器的小工具
 |---|---|---|
 | `LLM_BASE_URL` | 是 | OpenAI 兼容的对话接口地址（要支持 tools 和 stream）。代码里**没有默认值**，不填会直接报错退出 |
 | `LLM_API_KEY` | 是 | 对应密钥 |
-| `LLM_MODEL` | 建议 | 默认 `Qwen3.6-27B`。代码会传 `enable_thinking: False` 关掉思考 |
+| `LLM_MODEL` | 建议 | 现在机器上用 `deepseek-v4.1-flash`；不填时代码默认 `Qwen3.6-27B`。请求会带 `chat_template_kwargs.enable_thinking=False` 关掉思考 |
 | `SILICONFLOW_API_KEY` | 云端识别时 | 硅基流动的密钥，`ASR_BACKEND` 为 `cloud`/`auto` 时用 |
 | `ASR_BACKEND` | | `local` / `cloud` / `auto`（当前用 `auto`） |
 | `ASR_TIMEOUT` | | 云端识别超时秒数，超时用本地结果（当前 2.5） |
