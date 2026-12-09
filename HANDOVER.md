@@ -2,7 +2,7 @@
 
 写给接手这个仓库、要继续改它的人。读完这一份，你应该能：在一台新树莓派上把台灯跑起来，知道每个功能在哪个文件，改完怎么部署和验证，以及哪些坑已经踩过。
 
-- 整理时间：2026-12-07
+- 整理时间：2026-12-07，12-08 更新（对话逻辑、唤醒词、文字指令、后台识别）
 - 代码状态：和树莓派上正在运行的版本一致（逐文件比对过）。
 - 密钥、模型接口地址、树莓派密码都**不在仓库里**，见“密钥和配置”。
 
@@ -14,8 +14,10 @@
 
 ```
 麦克风 → 回声消除 → 语音切句（本地 VAD）→ 语音识别（云端 SenseVoice，失败退回本地 sherpa）
-       → 大模型（OpenAI 兼容接口，带工具调用）→ 技能（转头、点头、看、找、跟随、像素屏、灯光）
-       → edge-tts 语音合成 → 扬声器
+       → 唤醒词“小乐小乐”过滤（网页文字指令不用）→ 大模型（OpenAI 兼容接口，带工具调用）
+       → 技能（转头、点头、看、找、跟随、像素屏、灯光）→ edge-tts 语音合成 → 扬声器
+
+摄像头 → 后台 YOLO（物体）+ MediaPipe（手、手指指向）→ “最近看到”，每轮发给大模型
 ```
 
 另外有：
@@ -46,6 +48,7 @@ sim/                      树莓派上 ~/sim/（运动、视觉、像素屏、�
   motion.py               ★ 运动引擎（Motion 类）：规划、跟随 track/track_head、浮动、上电/卸力
   kinematics.py           正逆运动学（Lamp 类）
   vision.py               ★ 摄像头、YOLO 检测、投影到台灯坐标、MediaPipe 手（按需加载）
+  vision_settings.py      后台识别参数（间隔、阈值、手），网页可调，存 ~/.config/lelamp/vision.json
   pixels.py               ★ 8×5 像素屏：表情、动画、矢量场景、抖动、亮度
   lamp_ctl.py             网页总控的后端：systemd、模式切换、音量、运动参数
   twin_server.py          孪生网页服务（:8090），也能在 Mac 上跑
@@ -147,7 +150,7 @@ audio_test.py             Mac 上测树莓派麦克风/扬声器的小工具
    cd lelamp_runtime && git checkout ee23699
    git apply /path/to/this/repo/pi/upstream_patches/lelamp_runtime.patch
    uv sync
-   uv pip install ultralytics opencv-contrib-python mediapipe==0.10.14 openai edge-tts sherpa-onnx scipy
+   uv pip install ultralytics opencv-contrib-python mediapipe==0.10.14 openai edge-tts sherpa-onnx scipy pypinyin
    ```
    补丁改了依赖（livekit 版本、加了 scipy/edge-tts/sherpa-onnx、清华镜像源）和几处官方代码。
    在国内网络下 HuggingFace 和 GitHub 可能连不上：上面 `git remote` 用过 `gh-proxy.com` 代理。
@@ -178,7 +181,9 @@ audio_test.py             Mac 上测树莓派麦克风/扬声器的小工具
 |---|---|---|
 | `LLM_BASE_URL` | 是 | OpenAI 兼容的对话接口地址（要支持 tools 和 stream）。代码里**没有默认值**，不填会直接报错退出 |
 | `LLM_API_KEY` | 是 | 对应密钥 |
-| `LLM_MODEL` | 建议 | 现在机器上用 `deepseek-v4.1-flash`；不填时代码默认 `Qwen3.6-27B`。请求会带 `chat_template_kwargs.enable_thinking=False` 关掉思考 |
+| `LLM_MODEL` | 建议 | 现在机器上用 `claude-haiku-4-5`（12-08 从 `deepseek-v4.1-flash` 换过来：同一网关实测首字 2–6 s，deepseek 12–26 s）；不填时代码默认 `Qwen3.6-27B`。请求会带 `chat_template_kwargs.enable_thinking=False` |
+| `LAMP_WAKE_WORD` | | 唤醒词，默认 `小乐小乐`；设为空字符串则关闭（所有听到的话都发给大模型，旧行为） |
+| `LAMP_WAKE_WINDOW_S` `LAMP_GATHER_S` | | 回答后免叫名字接话的时间（默认 6 s）；一句话被停顿切开时等后半句的时间（默认 1 s） |
 | `SILICONFLOW_API_KEY` | 云端识别时 | 硅基流动的密钥，`ASR_BACKEND` 为 `cloud`/`auto` 时用 |
 | `ASR_BACKEND` | | `local` / `cloud` / `auto`（当前用 `auto`） |
 | `ASR_TIMEOUT` | | 云端识别超时秒数，超时用本地结果（当前 2.5） |
@@ -208,7 +213,14 @@ vcgencmd measure_temp; vcgencmd get_throttled  # 温度、是否降频/欠压（
 - `语音 + 手势`：两者同时。手在板子上方时灯头跟手，动作技能会被拦下；手拿开回到待命姿态。口令“打开手势”“退出手势”。
 - `释放灯臂`：主程序收起灯臂、卸力、交出串口，语音暂停。
 
-醒来方式：拍两下灯头（检测舵机位置的微小抖动 + 麦克风的敲击声）。
+醒来方式：拍两下灯头（检测舵机位置的微小抖动 + 麦克风的敲击声），或者叫“小乐小乐”（可以连着说指令，
+“小乐小乐，帮我找杯子”），或者在网页上发文字指令。
+
+**怎么跟它说话**（12-08 起）
+- 语音指令要以“小乐小乐”开头。没叫名字的话只作为背景记下，不回应、不打断。台灯刚回答完，可以不叫名字接一句（只算一句）。
+- 网页总控页“指令输入”卡片：打字发送，不用叫名字。可切“语音 + 文字”或“只用文字”（麦克风完全忽略，`~/.config/lelamp/input.json`）。
+- 新指令会中止正在做的那一轮，只执行最新的。“停”“别动”不用叫名字，立即刹车。
+- 网页总控页“后台识别”卡片：识别间隔、识别阈值、后台识别手（关 / 画面里有人时 / 每次）。
 
 ## 8. 改功能该看哪里
 
@@ -216,14 +228,18 @@ vcgencmd measure_temp; vcgencmd get_throttled  # 温度、是否降频/欠压（
 |---|---|
 | 加/改技能（大模型能调的动作） | `main_agent.py` 里 `class Body` 的 `@skill(...)` 方法。描述就是给模型看的说明，写清楚什么时候用。同时更新 `lamp_skills.md` |
 | 模型怎么理解指令、什么时候调哪个技能 | `lamp_skills.md`（规则和例子）+ `main_asr.py` 的 `INSTRUCTIONS`（人设） |
-| 说话时被打断的判断 | `main_agent.py` `Scheduler.on_user_text` / `_interrupt`：只输出 `[回应]` `[停止]` `[忽略]`，回应时交给正常回合（带工具） |
-| 本地口令（不走模型，立即生效） | `main_agent.py` 顶部 `STOP_WORDS` `MODE_IN` `MODE_OUT` `CALL_WORDS` |
+| 哪些话算指令、打断规则 | `main_agent.py` `Scheduler.on_user_text` / `_command_of` / `_dispatch`：唤醒词过滤，最新指令中止当前回合 |
+| 唤醒词和它的同音字 | `main_agent.py` `WAKE_WORD` `wake_split` `_WAKE_SYL`（按拼音匹配，需要 venv 里装 `pypinyin`） |
+| 待机时的唤醒 | `main_agent.py` `App._standby`（拍两下、唤醒词、文字指令）；拍两下的判断 `StrictTapDetector`，`TAP_*` 常量 |
+| 网页文字指令 | 网页 → `twin_server.py` `/ctl/say` → `lamp_ctl.send_text` 追加到 `~/.config/lelamp/input.jsonl` → `main_agent.py` `TextInbox` |
+| 本地口令（不走模型，立即生效） | `main_agent.py` 顶部 `STOP_WORDS` `MODE_IN` `MODE_OUT` |
 | 语音识别 | `main_asr.py`：`Recognizer`（只切句）、`SpeechToText`（选后端/回退）、`HearQueue`（按顺序识别不丢句） |
 | 说话断句的灵敏度 | `main_asr.py` `START_BLOCKS` `END_BLOCKS` `END_BLOCKS_LONG`（单位 30 ms） |
 | 声音卡顿 | `main_asr.py` `DEV_BLOCK`（40 ms）`AUDIO_LATENCY`（0.16 s）；日志每 10 秒打印 `audio: xruns=` |
 | TTS 声音/流式播放 | `main_asr.py` `TTS_VOICE` `synthesize_stream` `speak_stream` |
 | 运动速度、平滑度 | 网页“运动参数”（存 `~/.config/lelamp/motion.json`）；代码在 `sim/motion.py` |
-| 找东西（scan_for） | `main_agent.py` `SCAN_VIEWS` `SCAN_SETTLE_S` `SCAN_FRAMES` `SCAN_ALIASES`（中文名 → YOLO 类别） |
+| 找东西（scan_for） | `main_agent.py` `_scan_views` `_watch_for` `_lock_on`：转动中每帧都识别，任何置信度一出现就停下盯住；`SCAN_VIEWS` `SCAN_DWELL_S` `SCAN_IMGSZ` `SCAN_ALIASES`（中文名 → YOLO 类别，如 易拉罐 → bottle/cup，苹果 → apple/orange） |
+| 后台识别（最近看到） | `main_agent.py` `Watcher`（YOLO + 手）、`World`（同一物体多次看到合并、可信度规则）；参数在 `sim/vision_settings.py` |
 | 跟随物体/手（follow） | `main_agent.py` `_follow_loop`；手用 MediaPipe（`sim/vision.py`，`LAMP_HANDS`） |
 | 空闲时自己东张西望 | `main_agent.py` `class Life`，`LIFE_*` 常量 |
 | 手势板 → 灯头 | 读板子：`mgc3130.py`；坐标映射和范围：`gesture_position.py` `OFF_X/Y/Z`；跟随：`main_agent.py` `GestureLink` + `sim/motion.py` `track_head` |
@@ -250,7 +266,10 @@ vcgencmd measure_temp; vcgencmd get_throttled  # 温度、是否降频/欠压（
 - **云端识别会把麦克风听到的所有话（包括旁人聊天）发给硅基流动。** 是否收费没有核实。
 - **识别 A/B（2026-12-07，40 句真实录音）**：本地中位 0.38 s、空结果 13 句；云端中位 1.16 s、最长 5.96 s、空结果 2 句，准确率明显更好。所以默认 `auto`。
 - **重启时摄像头偶尔在 USB 上重新枚举**，第一次启动报“cannot open camera”，systemd 自动重启后正常。
-- **MediaPipe 只在 `follow(hand)` 时才加载**（首次约 2.6 s）。“识别手指指向哪个物体”默认关闭（`LAMP_HANDS=on` 打开，代价是每次 `perceive` 多约 105 ms CPU）。
+- **手部识别（MediaPipe）**：后台默认“画面里有人时”才识别手，首次看到人时加载约 3.6 s。识别到的手和手指指向写进“最近看到”。识别到手时每帧 CPU 从约 180 ms 升到约 240 ms，对话中主程序约占 1.1 个核、64°C、未降频。网页上可关。
+- **识别模型只有 COCO 80 类**（yolov8n）：没有易拉罐、钥匙、遥控器以外的很多日常东西。认不了的东西 `scan_for` 会立刻报告，请用户换说法。苹果常被认成橙子。
+- **大模型网关延迟波动大**：同一模型首字 1.6–6 s，偶发 503/429。换模型只改 `.env` 的 `LLM_MODEL`。
+- **拍两下**（12-08 修过两处）：手势模式下待机曾每秒重新开始，导致拍两下永远凑不齐；敲击后关节无声的余震曾被当成“推动”取消。修复后尚未在真机上验证拍两下。
 - **手势板帧率**：直连约 20–30 帧/秒（ESP32 时 30–36）。没有手时帧率接近 0 是正常的。
 - **lgpio 的坑**：对已占用的引脚再次 `gpio_claim_output` 返回 0 但**不改电平**。`mgc3130.py` 里已绕开，改那段代码时注意。
 - **大模型偶尔自作主张**：例如为了调 `home()` 先把手势跟随关掉。`lamp_skills.md` 里写了禁止，但要定期看日志里的 `skill arm_mode`。
@@ -263,6 +282,7 @@ vcgencmd measure_temp; vcgencmd get_throttled  # 温度、是否降频/欠压（
 |---|---|
 | 12-01–12-02 | 换掉官方实时语音：本地 sherpa 识别 + 云端大模型 + edge-tts；像素屏、舵机调试 |
 | 12-03 | 运动引擎（五次多项式、浮动）、孪生网页、摄像头视觉、找东西/跟随 |
+| 12-08 | 对话逻辑重写：唤醒词“小乐小乐”、只有叫名字才打断、最新指令中止当前回合、删掉大模型判断打断的调用；网页文字指令和“只用文字”开关；模型换成 claude-haiku-4-5；后台持续识别（物体 + 手 + 手指指向），网页可调间隔/阈值；scan_for 转动中持续识别、一出现就盯住、类别别名；待机时叫“小乐小乐”唤醒；修拍两下 |
 | 12-07 | 手势板改为直连 I2C（新驱动 `mgc3130.py`）；手势与语音并行、语音切换模式；打断不先停嘴；技能手册瘦身；TTS 流式播放；声卡缓冲加大、像素屏 120 Hz + 暗部截断；找东西多帧确认 + 类别别名；云端识别（auto 回退本地）；MediaPipe 按需加载；网页重构（状态与坐标、日志与对话单独一栏） |
 
 更细的过程记录在交接人本地（含内部接口和对话，不放仓库），需要可以找上一任要。

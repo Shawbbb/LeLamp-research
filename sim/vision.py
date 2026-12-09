@@ -89,6 +89,7 @@ class Obj:
     point: list           # aim point in the lamp frame (mm)
     where: str            # direction in words, from the lamp base
     t: float = field(default_factory=time.monotonic)
+    hits: int = 1         # how many separate frames saw it (World merges repeated sightings)
 
     @property
     def center(self):
@@ -192,8 +193,11 @@ class Camera:
             self.cap = None
 
 
+import vision_settings  # noqa: E402  det_conf lives there (web panel adjustable)
+
+
 class Vision:
-    def __init__(self, kin: Lamp = None, weights="/home/pi/lelamp_runtime/yolov8n.pt", conf=0.35):
+    def __init__(self, kin: Lamp = None, weights="/home/pi/lelamp_runtime/yolov8n.pt", conf=None):
         self.kin = kin or Lamp()
         self.weights, self.conf = weights, conf
         self.model = None
@@ -212,9 +216,10 @@ class Vision:
     def load(self):
         if self.model is None:
             import torch
-            torch.set_num_threads(2)         # leave cores for audio, ASR and the motion loop
             from ultralytics import YOLO
             self.model = YOLO(self.weights)
+            # after import + load: ultralytics resets the torch thread count (measured 3 instead of 2)
+            torch.set_num_threads(2)         # leave cores for audio, ASR and the motion loop
             import numpy as np
             self.model(np.zeros((HEIGHT, WIDTH, 3), np.uint8), imgsz=320, verbose=False)  # warm up
 
@@ -258,7 +263,10 @@ class Vision:
     def detect(self, frame, q, prefix="o", imgsz=320):
         self.load()
         with self.lock:
-            res = self.model(frame, imgsz=imgsz, conf=self.conf, verbose=False)[0]
+            # YOLO confidence threshold: lower finds more (small, far, partly hidden things) but also
+            # more false hits; main_agent only trusts a low one once several frames agree (World).
+            conf = self.conf if self.conf is not None else vision_settings.load()["det_conf"]
+            res = self.model(frame, imgsz=imgsz, conf=conf, verbose=False)[0]
         out = []
         for b in res.boxes:
             x1, y1, x2, y2 = (int(v) for v in b.xyxy[0].tolist())

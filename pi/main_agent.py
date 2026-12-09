@@ -43,6 +43,7 @@ sys.path.insert(0, "/home/pi/sim")
 from motion import IDLE, Motion, PLACES, REST, S as MOTION_S  # noqa: E402
 from kinematics import _norm, _sub  # noqa: E402
 from vision import HANDS_FOLLOW, HANDS_ON, Camera, Obj, Vision, direction_words  # noqa: E402
+import vision_settings  # noqa: E402
 from pixels import EXPRESSIONS, PRESET_INFO, Face, Pattern, Pixels, Scene, SceneError, Strip, preset  # noqa: E402
 
 import main_lamp  # noqa: E402
@@ -59,6 +60,7 @@ TAP_MAX_MOVE = 0.6        # units; a knock is 0.09-0.3, pushing the arm is more
 TAP_GAP_S = (0.18, 0.8)   # time between the two knocks
 TAP_QUIET_S = 0.45        # no other movement this long before the first and after the second knock
 TAP_DRIFT = 0.5           # units; the pose after the pair must be back where it was
+TAP_RING_S = 0.4          # joints keep ringing this long after a knock (silent): not "other movement"
 
 
 class StrictTapDetector(TapDetector):
@@ -91,7 +93,8 @@ class StrictTapDetector(TapDetector):
             before = [p for t, p in list(self.audio.peaks) if now - 1.2 <= t <= now - 0.4]
             base = float(np.median(before)) if before else self.audio.mic_floor()
             thr = max(base * TAP_MIC_X, TAP_MIC_MIN)
-            if pk < thr or moved > TAP_MAX_MOVE:
+            if pk < thr and moved <= TAP_MAX_MOVE and last_tick and now - last_tick < TAP_RING_S:
+                continue              # the last knock still ringing (silent): neither knock nor push
                 moves.append(now)
                 if self._ticks:
                     log.info("tap: cancelled by movement %.2f (mic %.3f < %.3f)", moved, pk, thr)
@@ -185,9 +188,7 @@ IDLE_SLEEP_S = main_lamp.IDLE_SLEEP_S
 LIGHT_AWAKE, LIGHT_STANDBY = main_lamp.LIGHT_AWAKE, main_lamp.LIGHT_STANDBY
 MAX_ROUNDS = 5
 IGNORE_TAG = "[忽略]"       # LLM reply for speech that was not meant for the lamp
-STOP_TAG = "[停止]"         # interrupt check: stop talking, no answer
-REPLY_TAG = "[回应]"        # interrupt check: stop and answer it as a normal turn (with tools)
-MERGE_S = 2.5               # a new utterance this soon, before the reply sounds, continues the last one
+GATHER_S = float(os.getenv("LAMP_GATHER_S", "1.0"))   # wait this long after a command for the rest of it
 HEARD_KEEP_S = 90           # recent utterances shown to the LLM as context
 HEARD_SHOW = 5
 CALL_WORDS = ("台灯", "小灯", "等一下", "等等", "不对", "错了", "不是")   # named the lamp
@@ -197,7 +198,88 @@ GESTURE_POSE_PORT = int(os.getenv("GESTURE_POSE_PORT", "8004"))
 GESTURE_API = os.getenv("GESTURE_API", "http://127.0.0.1:8766")
 GESTURE_HOLD_S = 1.5       # a hand older than this no longer holds the neck
 OBJ_KEEP_S = 120.0
+# Background watching: YOLO keeps running on the camera while awake, so "find / follow X" can act on
+# what was just seen instead of starting from nothing.
+WATCH_IMGSZ = 256          # ~220 ms wall / ~490 ms CPU per frame on the Pi (measured, 2 threads)
+WATCH_MOVING_PAUSE = True  # skip frames while the arm moves (motion blur, pose mismatch)
+SAME_OBJ_MM = 120.0        # sightings of one class closer than this are the same thing
+TRUST_CONF = 0.45          # one sighting this sure is enough to act on
+TRUST_HITS = 2             # otherwise it must have been seen on this many frames
+RECENT_S = 8.0             # "just seen": follow / scan_for start from it without searching
+HAND_KEEP_S = 15.0         # hands move away fast: forget a hand not seen for this long
+HAND_SAME_MM = 250.0       # a hand this close to a known one is the same hand (keeps its id)
 STOP_WORDS = ("停", "别动", "停下", "停止", "不要动")
+
+# Wake word. While awake the mic stays open, but only speech that starts with the wake word (or
+# comes within WAKE_WINDOW_S after it, for "小乐小乐" ... pause ... "帮我找杯子") reaches the
+# LLM; everything else is only remembered as context. LAMP_WAKE_WORD="" turns this off (old
+# behaviour: every utterance goes to the LLM).
+WAKE_WORD = os.getenv("LAMP_WAKE_WORD", "小乐小乐")
+WAKE_WINDOW_S = float(os.getenv("LAMP_WAKE_WINDOW_S", "6"))    # one utterance after the word / a reply
+WAKE_ACK = "嗯？"                                               # said when the word comes alone
+
+
+def _pinyin(text):
+    """Syllables without tones; Chinese only. Falls back to the characters if pypinyin is missing."""
+    try:
+        from pypinyin import lazy_pinyin
+    except ImportError:
+        return [c for c in text if "\u4e00" <= c <= "\u9fff"]
+    return [p for p in lazy_pinyin(text) if p.isalpha() and p.isascii()]
+
+
+# What the recognizers made of "小乐" (local model measured: 小了, 想了, 行了, 晓乐, 小勒).
+_WAKE_SYL = {"xiao": {"xiao", "xiang", "xing", "shao", "jiao"}, "le": {"le", "lei", "ler", "la"}}
+
+
+def wake_split(text, word=WAKE_WORD):
+    """-> (heard the wake word, the command after it). Matches by sound, not characters: two
+    syllables like 小乐 (either one may be misheard), once or twice, at the start of the utterance
+    (after at most one filler syllable like 嗯/哎). The command is what follows."""
+    if not word:
+        return True, text
+    t = text.strip()
+    if t.startswith(word):                      # exact text: cheap path, keeps punctuation of the rest
+        return True, t[len(word):].lstrip("，,。.！!？? ")
+    syl = _pinyin(word)
+    pat = syl[:2] if len(syl) >= 2 else syl     # "小乐小乐" is the same pair twice
+    chars = [c for c in t if "\u4e00" <= c <= "\u9fff" or c.isalnum()]
+    py = _pinyin("".join(chars))
+    if len(py) != len(chars):                   # mixed text pypinyin split differently: give up
+        return False, text
+
+    def pair_at(i, loose):
+        """小乐 at syllable i. strict: 小 heard right, 乐 may be 了/勒. loose: 小 misheard too."""
+        if i + 1 >= len(py):
+            return False
+        a, b = py[i], py[i + 1]
+        if b not in _WAKE_SYL.get(pat[1], {pat[1]}):
+            return False
+        return a == pat[0] or (loose and a in _WAKE_SYL.get(pat[0], {pat[0]}))
+
+    def second_at(i):                           # the repeated half: 小乐 again, or 小子 (measured)
+        return pair_at(i, True) or (i + 1 < len(py) and py[i] == pat[0] and py[i + 1] == "zi")
+
+    for start in (0, 1):                        # allow one filler syllable in front
+        first_strict = pair_at(start, False)
+        first_loose = pair_at(start, True)
+        if not first_loose:
+            continue
+        end = start + 2
+        if second_at(end):
+            end += 2                            # 小乐小乐 / 想了小子 / 行了小乐
+        elif not first_strict or "".join(chars[start:start + 2]) != word[:2]:
+            continue                            # once only: must read 小乐 exactly (行了/太小了 are words)
+        # map syllable index back into the original text
+        n, cut = 0, len(t)
+        for k, c in enumerate(t):
+            if "\u4e00" <= c <= "\u9fff" or c.isalnum():
+                if n == end:
+                    cut = k
+                    break
+                n += 1
+        return True, t[cut:].lstrip("，,。.！!？? ")
+    return False, text
 
 # speech detection: start sooner and keep more audio from before the trigger, so the first
 # syllables are not cut off (main_asr defaults: 6 blocks, 8 blocks preroll, 0.004)
@@ -218,6 +300,8 @@ def load_volume():
 
 MODE_FILE = "/home/pi/.config/lelamp/mode.json"      # written by the web control panel
 AGENT_FILE = "/home/pi/.config/lelamp/agent.json"    # what this program is doing, for the panel
+INPUT_FILE = "/home/pi/.config/lelamp/input.jsonl"   # typed commands from the web panel, one per line
+INPUT_CONF = "/home/pi/.config/lelamp/input.json"    # {"mic": true|false}: voice on, or text only
 
 
 def want_mode():
@@ -238,6 +322,51 @@ def set_mode_file(mode):
         os.chown(MODE_FILE, 1000, 1000)
     except OSError as e:
         log.warning("cannot write %s: %s", MODE_FILE, e)
+
+
+def mic_enabled():
+    """False: text-only fallback, the microphone is ignored (typed commands only)."""
+    try:
+        with open(INPUT_CONF) as f:
+            return bool(json.load(f).get("mic", True))
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+class TextInbox:
+    """Typed commands from the web panel (twin_server appends JSON lines to INPUT_FILE). Only
+    lines added after this program started count; each is read once."""
+
+    def __init__(self, path=INPUT_FILE):
+        self.path = path
+        try:
+            self.pos = os.path.getsize(path)
+        except OSError:
+            self.pos = 0
+
+    def poll(self):
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            return []
+        if size < self.pos:
+            self.pos = 0                     # file was rotated by the web server
+        if size == self.pos:
+            return []
+        with open(self.path, encoding="utf-8") as f:
+            f.seek(self.pos)
+            data = f.read()
+        cut = data.rfind("\n") + 1           # keep a half-written last line for next time
+        self.pos += len(data[:cut].encode("utf-8"))
+        out = []
+        for line in data[:cut].splitlines():
+            try:
+                t = str(json.loads(line).get("text", "")).strip()
+            except (ValueError, AttributeError):
+                continue
+            if t:
+                out.append(t[:500])
+        return out
 
 
 def report_arm(arm):
@@ -304,7 +433,10 @@ def _box_iou(a, b):
 SCAN_VIEWS = [(0, 350, 0), (35, 350, 0), (-35, 350, 0), (70, 300, 0), (-70, 300, 0),
               (0, 700, 300), (40, 700, 300), (-40, 700, 300)]   # (azimuth deg, distance mm, z mm)
 SCAN_SETTLE_S = 0.4        # after the arm stops: let the image settle (blur, exposure) before looking
-SCAN_FRAMES = 3            # detect on this many fresh frames per view, keep the best per class
+SCAN_FRAMES = 3            # frames used to fine-aim once the target is locked
+SCAN_DWELL_S = 1.0         # keep detecting this long at each view after the arm stopped
+SCAN_IMGSZ = 320           # ~3-4 detections/s on the Pi, also while the head is turning
+SCAN_GAZE_S = 30.0         # after finding it, keep the eyes on it this long (idle life re-aims)
 
 # What the user / LLM may call a thing -> the YOLO (COCO) classes that count as that thing.
 # Matching only the exact class name missed e.g. scan_for("杯子") or a cup seen as a wine glass.
@@ -312,14 +444,19 @@ SCAN_ALIASES = {
     "cup": ("cup", "wine glass", "mug"), "杯子": ("cup", "wine glass"), "水杯": ("cup", "wine glass"),
     "杯": ("cup", "wine glass"), "马克杯": ("cup",), "wine glass": ("wine glass", "cup"),
     "bottle": ("bottle",), "瓶子": ("bottle",), "水瓶": ("bottle",),
+    # COCO has no can: a can is seen as bottle or cup (measured: red can -> bottle 61%)
+    "易拉罐": ("bottle", "cup"), "罐子": ("bottle", "cup"), "可乐": ("bottle", "cup"),
+    "饮料": ("bottle", "cup"), "can": ("bottle", "cup"), "啤酒": ("bottle", "cup", "wine glass"),
     "bowl": ("bowl",), "碗": ("bowl",),
     "cell phone": ("cell phone",), "phone": ("cell phone",), "手机": ("cell phone",),
     "laptop": ("laptop",), "电脑": ("laptop",), "笔记本": ("laptop",),
     "keyboard": ("keyboard",), "键盘": ("keyboard",), "mouse": ("mouse",), "鼠标": ("mouse",),
     "book": ("book",), "书": ("book",), "remote": ("remote",), "遥控器": ("remote",),
     "person": ("person",), "人": ("person",),
-    "banana": ("banana",), "香蕉": ("banana",), "apple": ("apple",), "苹果": ("apple",),
-    "orange": ("orange",), "橙子": ("orange",), "桔子": ("orange",),
+    "banana": ("banana",), "香蕉": ("banana",),
+    # the small model mixes up small round fruit: an apple is often seen as orange (measured)
+    "apple": ("apple", "orange"), "苹果": ("apple", "orange"),
+    "orange": ("orange", "apple"), "橙子": ("orange", "apple"), "桔子": ("orange", "apple"),
     "scissors": ("scissors",), "剪刀": ("scissors",), "chair": ("chair",), "椅子": ("chair",),
     "clock": ("clock",), "钟": ("clock",), "vase": ("vase",), "花瓶": ("vase",),
     "teddy bear": ("teddy bear",), "玩偶": ("teddy bear",), "backpack": ("backpack",), "书包": ("backpack",),
@@ -368,18 +505,149 @@ class World:
         self.lock = threading.Lock()
 
     def remember(self, objs):
+        """Add sightings. A sighting of a class near one already known updates that entry (same id,
+        new position and time, hits + 1), so the id the LLM was told stays valid and repeated
+        frames build up trust in a low-confidence thing."""
         with self.lock:
             now = time.monotonic()
+            used = set()             # two cups side by side in one frame stay two entries
             for o in objs:
+                if o.cls == "hand":
+                    # hands move all the time: match the nearest known hand within HAND_SAME_MM so
+                    # the id stays the same; a hand is trusted at once (MediaPipe has no low scores)
+                    known = [k for k, p in self.objects.items() if p.cls == "hand" and k not in used
+                             and now - p.t < HAND_KEEP_S and p.point]
+                    if known and o.point:
+                        k = min(known, key=lambda k: math.dist(self.objects[k].point, o.point))
+                        if math.dist(self.objects[k].point, o.point) < HAND_SAME_MM:
+                            o.id, o.hits = k, self.objects[k].hits + 1
+                    used.add(o.id)
+                    self.objects[o.id] = o
+                    continue
+                if not o.point:
+                    self.objects[o.id] = o
+                    continue
+                same = [k for k, p in self.objects.items() if k not in used and p.cls == o.cls
+                        and p.point and math.dist(p.point, o.point) < SAME_OBJ_MM]
+                if same:
+                    k = min(same, key=lambda k: math.dist(self.objects[k].point, o.point))
+                    p = self.objects[k]
+                    o.id = p.id
+                    o.hits = p.hits + o.hits          # o.hits: frames in this batch (>= 1)
+                    o.conf = max(o.conf, 0.7 * p.conf)      # keep some of the earlier certainty
+                used.add(o.id)
                 self.objects[o.id] = o
-            self.objects = {k: o for k, o in self.objects.items() if now - o.t < OBJ_KEEP_S}
+            self.objects = {k: o for k, o in self.objects.items()
+                            if now - o.t < (HAND_KEEP_S if o.cls == "hand" else OBJ_KEEP_S)}
+
+    @staticmethod
+    def trusted(o):
+        return o.cls == "hand" or o.conf >= TRUST_CONF or o.hits >= TRUST_HITS
 
     def find(self, target):
         with self.lock:
             if target in self.objects:
                 return self.objects[target]
-            hits = [o for o in self.objects.values() if o.cls == target]
+            if target in HAND_WORDS:
+                target = "hand"
+            hits = [o for o in self.objects.values() if o.cls == target and self.trusted(o)]
             return max(hits, key=lambda o: (o.t, o.conf)) if hits else None
+
+    def recent(self, classes, within=RECENT_S, loose=False):
+        """Newest trusted (loose: any) sighting of any of `classes` in the last `within` s, or None."""
+        with self.lock:
+            now = time.monotonic()
+            hits = [o for o in self.objects.values() if o.cls in classes and now - o.t < within
+                    and (loose or self.trusted(o))]
+            return max(hits, key=lambda o: (o.t, o.conf)) if hits else None
+
+    def visible(self, within=RECENT_S):
+        """Trusted things seen in the last `within` seconds, newest first."""
+        with self.lock:
+            now = time.monotonic()
+            return sorted((o for o in self.objects.values() if now - o.t < within and self.trusted(o)),
+                          key=lambda o: -o.t)
+
+
+class Watcher:
+    """Runs YOLO (and MediaPipe hands, see vision_settings) on the camera in the background while
+    the lamp is awake (every watch_s,
+    only while the arm stands still), and stores what it sees in World. Pauses while a task,
+    a perceive or the idle life runs its own detection, and while asleep."""
+
+    def __init__(self, cam, vis, world, motion, quiet_fn=lambda: True):
+        self.cam, self.vis, self.world, self.m = cam, vis, world, motion
+        self.quiet_fn = quiet_fn         # False while the lamp speaks: keep the CPU for audio
+        self.on = False
+        self.paused = 0                  # >0: someone else is using YOLO / the neck
+        self.lock = threading.Lock()
+        self.n, self.n_hands, self.cpu, self.t0 = 0, 0, 0.0, time.monotonic()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def start(self):
+        self.on = True
+
+    def stop(self):
+        self.on = False
+
+    def pause(self):
+        with self.lock:
+            self.paused += 1
+
+    def resume(self):
+        with self.lock:
+            self.paused = max(0, self.paused - 1)
+
+    def _run(self):
+        after = 0.0
+        while True:
+            cfg = vision_settings.load()
+            every = cfg["watch_s"]
+            time.sleep(every if every > 0 else 1.0)
+            if every <= 0 or not self.on or self.paused or not self.cam.running:
+                continue
+            if WATCH_MOVING_PAUSE and (self.m.busy() or self.m.track_goal is not None):
+                continue                 # moving: blurred frames, pose and picture out of step
+            if not self.quiet_fn():
+                continue
+            try:
+                frame, after, q = self.cam.get(after=after, timeout=1.0)
+                c0 = time.thread_time()
+                objs = self.vis.detect(frame, q, prefix="w", imgsz=WATCH_IMGSZ)
+                hands = self._hands(frame, q, objs, cfg["hands"])
+                self.cpu += time.thread_time() - c0
+            except Exception as e:
+                log.debug("watch: %s", e)
+                continue
+            if self.paused or not self.on:
+                continue                 # a task started meanwhile: its own detections win
+            if hands:
+                pointed = self.vis.pointing(frame, objs, hands)
+                for h in hands:
+                    h.pointing = pointed.cls if pointed else None
+                objs = objs + hands
+            if objs:
+                self.world.remember(objs)
+                ui.detections(objs)
+            self.n += 1
+            self.n_hands += bool(hands)
+            now = time.monotonic()
+            if now - self.t0 > 60:
+                log.info("watch: %d frames (%d with hands) in %.0f s, %.0f ms CPU each", self.n,
+                         self.n_hands, now - self.t0, 1000 * self.cpu / max(1, self.n))
+                self.n, self.n_hands, self.cpu, self.t0 = 0, 0, 0.0, now
+
+    def _hands(self, frame, q, objs, mode):
+        """mode 0 off, 1 only when YOLO sees a person (hands come with people), 2 every frame."""
+        if mode <= 0 or not HANDS_FOLLOW:
+            return []
+        if mode == 1 and not any(o.cls == "person" for o in objs):
+            return []
+        try:
+            return self.vis.detect_hands(frame, q, prefix="h")
+        except Exception as e:
+            log.info("watch: hands unavailable (%s)", e)
+            return []
 
 
 class Task:
@@ -402,6 +670,8 @@ class Body:
         self.sleep_requested = False
         self.face = None                      # pixels.Face while awake
         self.glink = None                     # GestureLink, set by App (parallel following)
+        self.watch = None                     # Watcher, set by App (background detection)
+        self.life = None                      # Life, set by App: keeps looking at what scan_for found
         self.stop_speaking_fn = None          # set by App
 
     # ---- registry
@@ -467,12 +737,16 @@ class Body:
         return t
 
     def _task_main(self, t, fn):
+        if self.watch is not None:
+            self.watch.pause()
         try:
             fn(t)
         except Exception as e:
             log.exception("task %s failed", t.kind)
             self.emit(f"{t.kind}({t.target}) 出错停止：{e}")
         finally:
+            if self.watch is not None:
+                self.watch.resume()
             with self.task_lock:
                 if self.task is t:
                     self.task = None
@@ -485,6 +759,8 @@ class Body:
         o = self.world.find(target)
         if o:
             return o.point, f"{o.cls}({o.id})"
+        if target in HAND_WORDS:
+            return None, "最近没看到手。要找用户的手就用 follow(hand)（会在画面里找并跟着它），或先 look_at(user)。"
         return None, f"不认识的目标 {target}：可以用 {', '.join(PLACES)}，或看到过的物品编号/类别"
 
     # ---- motion skills
@@ -572,19 +848,33 @@ class Body:
            "在后台运行，进展通过任务事件告诉你。",
            {"target": {"type": "string"}}, ["target"], kind="task")
     def follow(self, target):
-        o = self.world.find(str(target))
-        cls = o.cls if o else str(target).strip()
-        if cls in HAND_WORDS:
+        name = str(target).strip()
+        if name in HAND_WORDS:
+            o = self.world.recent(("hand",))     # seen by the background watcher: start there
+        else:
+            o = self.world.find(name)
+        if o is None and name not in HAND_WORDS:
+            classes = scan_classes(name)
+            # just seen by the background watcher: start right there, no search
+            o = self.world.recent(classes) or next(
+                (x for x in (self.world.find(c) for c in classes) if x), None)
+        else:
+            classes = (o.cls,) if o else ()
+        cls = o.cls if o else (classes[0] if classes else name)
+        if name in HAND_WORDS or cls in HAND_WORDS:
             if not HANDS_FOLLOW:
                 return "错误：手部识别已关闭（LAMP_HANDS=off），不能用摄像头跟随手。可以让用户用手势板（arm_mode gesture）。"
-            cls, o = "hand", None
+            cls = "hand"
         if cls in PLACES:
             return "错误：follow 要用物品，不是地点"
         seed = o.point if o else None
         self._start_task("follow", cls, lambda t: self._follow_loop(t, cls, seed))
         if seed:
             self.m.look(seed, min_dist=TRACK_DIST_MM)
-        return f"开始跟随 {cls}" + ("" if o else "（还没看到它，先在当前画面里找）")
+        if not o:
+            return f"开始跟随 {cls}（还没看到它，先在当前画面里找）"
+        age = time.monotonic() - o.t
+        return f"开始跟随 {cls}({o.id})，{age:.0f} 秒前在{o.where}看到它，已转过去"
 
     def _follow_loop(self, t, cls, seed):
         """Hands: MediaPipe on every frame (YOLO has no hand class). Other things: YOLO finds the
@@ -709,9 +999,9 @@ class Body:
         finally:
             self.m.float_on = True
 
-    def _look_still(self, t):
+    def _look_still(self, t, classes=None):
         """Wait for the arm to stop and the picture to settle, then detect on SCAN_FRAMES fresh
-        frames. Returns the best detection per class (highest confidence) and all objects seen."""
+        frames. Returns the best detection per class (highest confidence)."""
         time.sleep(0.1)
         while self.m.busy() and not t.stop.is_set():
             time.sleep(0.03)
@@ -724,50 +1014,98 @@ class Body:
                 frame, after, q = self.cam.get(after=after)
             except RuntimeError:
                 break
-            objs = self.vis.detect(frame, q)
+            objs = self.vis.detect(frame, q, imgsz=SCAN_IMGSZ)
             ui.detections(objs)
             for o in objs:
                 if o.cls not in best or o.conf > best[o.cls].conf:
                     best[o.cls] = o
         return best
 
+    def _watch_for(self, t, classes, seen, until_still=True, dwell=SCAN_DWELL_S):
+        """Detect on every new frame while the head moves to the current view and for `dwell`
+        seconds after it stopped. Returns the first sighting of `classes` at ANY confidence (the
+        threshold is the panel's det_conf), or None. `seen` collects the best of other classes."""
+        after, still_since = time.monotonic(), None
+        while not t.stop.is_set():
+            moving = self.m.busy()
+            if moving:
+                still_since = None
+            elif still_since is None:
+                still_since = time.monotonic()
+            elif time.monotonic() - still_since > SCAN_SETTLE_S + dwell:
+                return None
+            try:
+                frame, after, q = self.cam.get(after=after, timeout=1.5)
+            except RuntimeError:
+                return None
+            objs = self.vis.detect(frame, q, imgsz=SCAN_IMGSZ)
+            ui.detections(objs)
+            hits = [o for o in objs if o.cls in classes]
+            for o in objs:
+                if o.cls != "person" and (o.cls not in seen or o.conf > seen[o.cls].conf):
+                    seen[o.cls] = o
+            if hits:
+                return max(hits, key=lambda h: h.conf)
+        return None
+
+    def _lock_on(self, t, name, o, classes, how):
+        """Any sign of it is enough: stop the scan, turn to it, fine-aim if it shows up again, report
+        it and keep looking at it."""
+        self.m.look(o.point, now=True, min_dist=TRACK_DIST_MM)
+        t.status = f"看到 {o.cls}，盯住它"
+        again = self._look_still(t)
+        hits = [x for c, x in again.items() if c in classes]
+        c = max(hits, key=lambda h: h.conf) if hits else o
+        if hits and math.dist(c.point, o.point) > 60:
+            self.m.look(c.point, now=True, min_dist=TRACK_DIST_MM)          # fine aim
+        self.world.remember([c] + [x for k, x in again.items() if k not in classes])
+        if hits:
+            sure = ""
+        elif how == "just seen":
+            sure = f"，{time.monotonic() - o.t:.0f} 秒前看到过，转过去后没再看到，可能被挪走了"
+        else:
+            sure = "，只看到一眼，不太确定"
+        log.info("scan %s: locked on %s %s %.0f%% at %s (%s, seen again: %s)", name, c.id, c.cls,
+                 c.conf * 100, c.point, how, bool(hits))
+        if self.life is not None:                  # keep the eyes on it after the task ends
+            self.life.gaze = (c.cls, list(c.point))
+            self.life.gaze_until = time.monotonic() + SCAN_GAZE_S
+        self.emit(f"找到了 {name}：{c.id} {c.cls}（置信 {c.conf:.0%}{sure}），在{c.where}，正盯着它")
+
     def _scan_views(self, t, name, classes):
+        known = set(self.vis.model.names.values()) if getattr(self.vis, "model", None) else None
+        if known is not None and not any(c in known for c in classes):
+            self.emit(f"没法找 {name}：识别模型不认识这种东西（只认 {len(known)} 类常见物品）。"
+                      f"换个说法再试，比如它像瓶子、杯子还是碗")
+            return
+        o = self.world.recent(classes, loose=True)
+        if o is not None:
+            log.info("scan %s: just seen %s %s %.0f%% (%.1f s ago), going there",
+                     name, o.id, o.cls, o.conf * 100, time.monotonic() - o.t)
+            return self._lock_on(t, name, o, classes, "just seen")
+        seen = {}
+        # look where the head points first, then every view; detect all the way, also while turning
+        o = self._watch_for(t, classes, seen, dwell=0.3)
+        if o is not None:
+            return self._lock_on(t, name, o, classes, "in view")
         for i, (az, dist, z) in enumerate(SCAN_VIEWS):
             if t.stop.is_set():
                 return
             a = math.radians(az)
             self.m.look([round(-dist * math.cos(a)), round(dist * math.sin(a)), z], now=True)
             t.status = f"第 {i + 1}/{len(SCAN_VIEWS)} 个方向"
-            best = self._look_still(t)
-            seen = ", ".join(f"{c} {o.conf:.0%}" for c, o in sorted(best.items(), key=lambda kv: -kv[1].conf))
+            time.sleep(0.05)                       # let the move start, so busy() is true
+            o = self._watch_for(t, classes, seen)
             log.info("scan %s view %d/%d (az %+d, z %d): %s", name, i + 1, len(SCAN_VIEWS), az, z,
-                     seen or "nothing")
-            hits = [o for c, o in best.items() if c in classes]
-            if not hits:
-                continue
-            self.world.remember(list(best.values()))
-            o = max(hits, key=lambda h: h.conf)
-            if t.stop.is_set():
-                return
-            # Aim at it, then look again: a single frame in a corner can be a false hit, and the
-            # object may sit somewhere else than the first projection said.
-            self.m.look(o.point, now=True, min_dist=TRACK_DIST_MM)
-            t.status = f"看到 {o.cls}，正在转过去确认"
-            again = self._look_still(t)
-            confirm = [x for c, x in again.items() if c in classes]
-            if confirm:
-                c = max(confirm, key=lambda h: h.conf)
-                self.world.remember(list(again.values()))
-                if c.box and math.dist(c.point, o.point) > 60:
-                    self.m.look(c.point, now=True, min_dist=TRACK_DIST_MM)   # fine aim
-                log.info("scan %s: confirmed %s %s %.0f%% at %s", name, c.id, c.cls, c.conf * 100, c.point)
-                self.emit(f"找到了 {name}：{c.id} {c.cls}，在{c.where}，已经看向它")
-                return
-            log.info("scan %s: %s %.0f%% not confirmed after turning to it, keep scanning",
-                     name, o.cls, o.conf * 100)
+                     f"{o.cls} {o.conf:.0%}" if o else "no")
+            if o is not None:
+                return self._lock_on(t, name, o, classes, f"view {i + 1}")
         if not t.stop.is_set():
             self.m.look("user")
-            self.emit(f"转了一圈没找到 {name}（认的类别：{'/'.join(classes)}），已经转回来看着用户")
+            other = ", ".join(f"{c} {x.conf:.0%}" for c, x in
+                              sorted(seen.items(), key=lambda kv: -kv[1].conf)[:5])
+            self.emit(f"转了一圈没找到 {name}（认的类别：{'/'.join(classes)}），已经转回来看着用户。"
+                      + (f"一路上看到过：{other}" if other else ""))
 
     @skill("停止正在运行的长任务（follow / scan_for）。", kind="misc")
     def stop_task(self):
@@ -871,11 +1209,14 @@ class Body:
         else:
             lines.append("任务：无。")
         with self.world.lock:
-            objs = sorted(self.world.objects.values(), key=lambda o: -o.t)[:8]
+            objs = sorted((o for o in self.world.objects.values() if self.world.trusted(o)),
+                          key=lambda o: -o.t)[:8]
         if objs:
             now = time.monotonic()
-            lines.append("最近看到：" + "；".join(
-                f"{o.id} {o.cls} 在{o.where}（{now - o.t:.0f} 秒前）" for o in objs) + "。")
+            def item(o):
+                extra = f"，手指指向 {o.pointing}" if getattr(o, "pointing", None) else ""
+                return f"{o.id} {o.cls} 在{o.where}（{now - o.t:.0f} 秒前{extra}）"
+            lines.append("最近看到：" + "；".join(item(o) for o in objs) + "。")
         else:
             lines.append("最近看到：还没看过。")
         c = self.world.light
@@ -1043,8 +1384,8 @@ class Life:
 
 # ---------------------------------------------------------------- scheduler
 class Scheduler(Agent):
-    """Feeds events to the LLM one at a time. User speech preempts the running turn; task events
-    wait for it and are merged into the next turn."""
+    """Feeds events to the LLM one at a time. The newest user command preempts the running turn;
+    task events wait until nothing runs and are sent together."""
 
     def __init__(self, body: Body, audio, text_mode=False):
         super().__init__(body, audio)
@@ -1059,8 +1400,9 @@ class Scheduler(Agent):
         self.last_user_text, self.last_user_t = "", 0.0
         self.spoke = False                   # the current turn has produced speech
         self.ignored = False                 # the current turn answered IGNORE_TAG
-        self.merged = False
+        self.pending, self.pending_t = None, 0.0   # newest command, waiting GATHER_S for its rest
         self.cur = None                      # (user_msg, spoken so far) of the running turn
+        self.wake_until = 0.0                # commands without the wake word count until then
         self.loop = asyncio.get_running_loop()
         self.worker = asyncio.create_task(self._dispatch())
 
@@ -1070,52 +1412,99 @@ class Scheduler(Agent):
         ui.log("task", text)
         self.loop.call_soon_threadsafe(self.events.put_nowait, ("task", text))
 
-    def on_user_text(self, text):
-        """Every recognized utterance lands here; the lamp keeps listening all the time.
+    def on_user_text(self, text, source="voice"):
+        """Every recognized utterance (source="voice") or typed command (source="text") lands here.
 
-        - 停 / 别动: local emergency stop, right away.
-        - 手势/语音模式口令: switched locally, no LLM round trip.
-        - A short scrap (<= 2 chars: 嗯, 啊, a cough recognized as a word) while the lamp is
-          thinking or talking is only remembered, it does not interrupt.
-        - Speech that follows the previous utterance within MERGE_S while the reply has not started
-          to sound yet is the same sentence with a pause in it: the turn restarts with both parts.
-        - While the lamp is talking, nothing stops right away: the utterance goes to the LLM, which
-          decides the next move (keep talking and ignore it, stop talking, answer, change mode)
-          and writes the reply itself, so there is only one round trip."""
+        Only commands reach the LLM:
+          - typed text, always;
+          - speech that starts with the wake word (the word itself is cut off);
+          - one utterance right after the name said alone, or right after the lamp answered.
+        Everything else is only remembered as background ([最近还听到]), never answered and never
+        interrupts anything.
+
+        The newest command wins: if the lamp is thinking or talking, that turn is cancelled and
+        the new command runs (older unfinished ones are dropped, not queued). Speech arriving
+        within GATHER_S after a command, before its turn started, is the rest of the same sentence
+        and is appended to it. 停 / 别动 brake at once, no wake word needed."""
         now = time.monotonic()
-        self.last_activity = now
-        ui.log("user", text)
+        text = text.strip()
+        if not text:
+            return
+        ui.log("user", ("⌨ " if source == "text" else "") + text)
         t = text.replace(" ", "")
-        running = self.turn_task is not None and not self.turn_task.done()
+        if len(t) <= 4 and any(w in t for w in STOP_WORDS):
+            log.info("stop word %r", text)
+            self.last_activity = now
+            self.body.stop_task_now("急停")
+            self.body.m.stop()
+            self._cancel_running()
+            self._remember(text, "急停")
+            return
+
+        cmd = text if source == "text" else self._command_of(text, now)
+        if cmd is None:
+            return
+        self.last_activity = now
+        t = cmd.replace(" ", "")
         if len(t) <= 6 and any(w in t for w in MODE_IN):
             self._switch_mode(True)
-            self._remember(text, "切换到手势模式")
+            self._remember(cmd, "切换到手势模式")
             return
         if len(t) <= 6 and any(w in t for w in MODE_OUT):
             self._switch_mode(False)
-            self._remember(text, "退出手势模式")
+            self._remember(cmd, "退出手势模式")
             return
-        if len(t) <= 4 and any(w in t for w in STOP_WORDS):
-            self.body.stop_task_now("急停")
-            self.body.m.stop()
-        elif (running or self.audio.is_playing()) and len(t) <= 2:
-            log.info("heard %r while busy, not interrupting", text)
-            self._remember(text, "没有打断")
+        if self.pending is not None and now - self.pending_t < GATHER_S and source == "voice":
+            self.pending = self.pending + "，" + cmd      # rest of the same sentence
+            self.pending_t = now
+            log.info("gathered: %r", self.pending)
             return
-        elif running and not self.spoke and now - self.last_user_t < MERGE_S and self.last_user_text:
-            log.info("merging with previous utterance %r", self.last_user_text)
-            text = self.last_user_text + "，" + text
-            self.merged = True
-        elif (self.spoke and running) or self.audio.is_playing():
-            # The lamp is talking. Do NOT stop it here: the LLM decides, while it keeps talking.
-            self._remember(text, "你说话时听到的")
-            asyncio.ensure_future(self._interrupt(text, now))
-            return
-        if running:
+        if self._cancel_running():
+            log.info("new command replaces the running turn: %r", cmd)
+            ui.log("state", "换成新指令")
+        self.pending, self.pending_t = cmd, now
+        if self.body.face is not None:
+            self.body.face.express("thinking", GATHER_S + 3)   # heard you, working on it
+
+    def _command_of(self, text, now):
+        """Voice -> the command part, or None when it was not meant for the lamp."""
+        if not WAKE_WORD:
+            return text
+        woke, cmd = wake_split(text)
+        if woke:
+            if cmd.strip("，,。.！!？? "):
+                self.wake_until = 0.0
+                return cmd
+            # the name alone: stop talking, say "嗯？", take the next utterance as the command
+            log.info("wake word, waiting for the command")
+            ui.log("state", f"听到「{WAKE_WORD}」，请说")
+            self._cancel_running()
+            self.pending = None
+            self.wake_until = now + WAKE_WINDOW_S
+            if self.body.face is not None:
+                self.body.face.express("listening", WAKE_WINDOW_S)
+            asyncio.ensure_future(self.say(WAKE_ACK))
+            return None
+        if self.pending is not None and now - self.pending_t < GATHER_S:
+            return text                      # continuation of a command just given
+        if now < self.wake_until and not self.busy_talking():
+            self.wake_until = 0.0            # one utterance only: chatter cannot keep it open
+            log.info("answer without the name: %r", text)
+            return text
+        log.info("no wake word, not for me: %r", text)
+        self._remember(text, f"没叫「{WAKE_WORD}」，没回应")
+        return None
+
+    def busy_talking(self):
+        return (self.turn_task is not None and not self.turn_task.done()) or self.audio.is_playing()
+
+    def _cancel_running(self):
+        """Stop the current turn and its speech. True if something was running."""
+        was = self.busy_talking()
+        if self.turn_task is not None and not self.turn_task.done():
             self.turn_task.cancel()
         self.audio.clear_playback()
-        self.last_user_text, self.last_user_t = text, now
-        self.events.put_nowait(("user", text))
+        return was
 
     def _switch_mode(self, on):
         ui.log("state", "已切到手势跟随（语音照常可用）" if on else "已退出手势跟随，只用语音")
@@ -1123,56 +1512,6 @@ class Scheduler(Agent):
         if self.body.glink is not None:
             self.body.glink.enable(on)
         set_gesture_mode(on)
-
-    async def _interrupt(self, text, t_heard):
-        """The lamp is speaking and heard something: decide without cutting the speech.
-
-        A short check (no tools, tiny prompt, 4 tokens) answers one tag:
-          IGNORE_TAG -> not meant for the lamp: keep talking
-          STOP_TAG   -> stop talking, no answer
-          REPLY_TAG  -> stop talking and hand the utterance to the normal turn, which has the
-                        tools, so "摇摇头" while it talks really shakes the head instead of only
-                        getting a spoken answer.
-        """
-        t0 = time.time()
-        said = (self.cur[1] if self.cur else "") or next(
-            (m["content"] for m in reversed(self.history)
-             if m["role"] == "assistant" and m.get("content")), "")
-        last_user = self.last_user_text
-        prompt = (
-            f"你是一盏会说话、会动的台灯。你正在说：「{said[-80:]}」\n"
-            f"用户上一句是：「{last_user}」\n"
-            f"这时麦克风听到一句：「{text}」\n\n"
-            "只输出下面三个标签之一，不要别的字：\n"
-            f"{REPLY_TAG}：是对你说的（提问、纠正、新要求、让你做动作、接你的话）\n"
-            f"{STOP_TAG}：只是叫你闭嘴/别说了\n"
-            f"{IGNORE_TAG}：旁人闲聊、杂音、无关的话、只是附和（嗯、对、好）")
-        try:
-            r = await self.client.chat.completions.create(
-                model=main_asr.LLM_MODEL, messages=[{"role": "user", "content": prompt}],
-                max_tokens=6, temperature=0,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}})
-            ans = (r.choices[0].message.content or "").strip()
-        except Exception as e:
-            log.warning("interrupt check failed: %s", e)
-            ans = REPLY_TAG                  # when unsure, answer properly rather than ignore
-        log.info("interrupt %.1fs: %r -> %r", time.time() - t0, text, ans[:20])
-        if self.last_user_t > t_heard:
-            return                           # something newer already took over
-        if IGNORE_TAG in ans and REPLY_TAG not in ans:
-            ui.log("state", f"没打断：「{text}」不像是对我说的")
-            return
-        stop = STOP_TAG in ans and REPLY_TAG not in ans
-        ui.log("state", "按你的要求停下来了" if stop else "被打断")
-        if self.turn_task and not self.turn_task.done():
-            self.turn_task.cancel()
-        self.audio.clear_playback()
-        if stop:
-            self._remember(text, "让你停下")
-            return
-        self.heard = deque([h for h in self.heard if h[1] != text], maxlen=self.heard.maxlen)
-        self.last_user_text, self.last_user_t = text, time.monotonic()
-        self.events.put_nowait(("user", text))   # normal turn: tools available
 
     def _remember(self, text, note):
         self.heard.append((time.monotonic(), text, note))
@@ -1185,28 +1524,34 @@ class Scheduler(Agent):
         return "\n".join(f"- {now - t:.0f}秒前：「{s}」（{n}）" for t, s, n in rows[-HEARD_SHOW:])
 
     def cancel_turn(self):
-        if self.turn_task and not self.turn_task.done():
-            self.turn_task.cancel()
+        self._cancel_running()
+        self.pending = None
         while not self.events.empty():
             self.events.get_nowait()
 
     def busy(self):
-        return (self.turn_task is not None and not self.turn_task.done()) or self.audio.is_playing() \
-            or not self.events.empty()
+        return self.busy_talking() or self.pending is not None or not self.events.empty()
 
     async def _dispatch(self):
+        """One turn at a time. A user command (after GATHER_S of quiet) starts a turn at once; task
+        events wait until nothing runs and are sent together. A newer command cancels the running
+        turn in on_user_text, so here the newest command always goes next."""
         while True:
-            kind, text = await self.events.get()
-            parts = [(kind, text)]
-            while not self.events.empty():
-                parts.append(self.events.get_nowait())
-            users = [t for k, t in parts if k == "user"]
-            tasks = [t for k, t in parts if k == "task"]
+            await asyncio.sleep(0.05)
+            now = time.monotonic()
             lines = []
-            if users:
-                lines.append("用户说：" + users[-1])
-            for t in tasks:
-                lines.append("任务事件：" + t)
+            if self.pending is not None and now - self.pending_t >= GATHER_S:
+                cmd, self.pending = self.pending, None
+                self.last_user_text, self.last_user_t = cmd, now
+                lines.append("用户说：" + cmd)
+            elif self.pending is not None or self.busy_talking() or self.events.empty():
+                continue
+            while not self.events.empty():
+                kind, text = self.events.get_nowait()
+                if kind == "task":
+                    lines.append("任务事件：" + text)
+            if not lines:
+                continue
             self.turn_task = asyncio.create_task(self._safe_turn("\n".join(lines)))
             await asyncio.wait([self.turn_task])
             self.last_activity = time.monotonic()
@@ -1215,16 +1560,15 @@ class Scheduler(Agent):
         try:
             await self.turn(event)
         except asyncio.CancelledError:
-            log.info("turn interrupted")
-            ui.log("state", "被打断")
+            log.info("turn cancelled (newer command or stop)")
             # keep the context: what was asked and how far the answer got
-            if self.cur and not self.merged:
+            if self.cur:
                 msg, spoken = self.cur
                 self.history.append(msg)
                 self.history.append({"role": "assistant",
                                      "content": (spoken.strip() + "……（被打断）") if spoken.strip() else "（还没回答就被打断）"})
                 self._trim_history()
-            self.merged = False
+            self.cur = None
         except Exception as e:
             log.exception("turn failed: %s", e)
             await self.say("抱歉，我的脑子刚才卡了一下。")
@@ -1340,6 +1684,9 @@ class Scheduler(Agent):
             return
         self.history.extend(new_items)
         self._trim_history()
+        if WAKE_WORD and spoken.strip():
+            # the lamp just spoke: the user may answer once without the name
+            self.wake_until = time.monotonic() + WAKE_WINDOW_S
         log.info("turn done %.1fs  reply=%r", time.time() - t0, spoken)
         if spoken.strip():
             ui.log("lamp", spoken.replace(IGNORE_TAG, "").strip(), secs=round(time.time() - t0, 1))
@@ -1569,6 +1916,9 @@ class App:
         self.m = self.rgb = self.cam = self.vis = self.audio = None
         self.greet_pcm = None
         self.stt = self.hear = None
+        self.standby_hear = None        # HearQueue used only in standby (wake word)
+        self.wake_heard = None          # set by it: "" = the name alone, else the command after it
+        self.typed_voice = deque()      # a command said together with the wake word in standby
 
     async def run(self):
         if not os.getenv("LLM_API_KEY"):
@@ -1615,6 +1965,12 @@ class App:
         body.stop_speaking_fn = self.audio.clear_playback
         self.m.home_pose = self.m.idle_pose()
         self.life = Life(self.m, body)
+        body.life = self.life
+        self.inbox = TextInbox()
+        self.typed = deque()                    # typed commands that woke the lamp, not yet handled
+        self.watch = Watcher(self.cam, self.vis, world, self.m,
+                             quiet_fn=lambda: not self.audio.is_playing())
+        body.watch = self.watch
 
         if self.text_mode:
             await self._text_loop(agent, body)
@@ -1635,7 +1991,7 @@ class App:
                 await self._away(agent, body)
                 direct = True                   # switched back on purpose: wake right away
                 continue
-            if not direct and not await self._standby(taps):
+            if not direct and not await self._standby(taps, recognizer):
                 continue
             direct = False
             await self._wake(agent, body, recognizer)
@@ -1644,6 +2000,7 @@ class App:
                 if want_mode() != "off":
                     continue                    # gesture on/off only: keep talking
                 self.life.stop()
+                self.watch.stop()
                 body.stop_task_now("切换模式")
                 agent.cancel_turn()
                 self.audio.clear_playback()
@@ -1656,6 +2013,7 @@ class App:
         log.info("mode %s: releasing the arm", mode)
         ui.log("state", "灯臂已释放，语音暂停")
         self.life.stop()
+        self.watch.stop()
         body.stop_task_now("切换模式")
         self.rgb.solid(LIGHT_STANDBY)
         self.rgb.play(preset("standby", 0))
@@ -1680,31 +2038,73 @@ class App:
         recognizer.calibrate(levels)
         log.info("noise floor %.4f, threshold %.4f", recognizer.floor, recognizer.threshold)
 
-    async def _standby(self, taps):
+    async def _standby(self, taps, recognizer):
         self.rgb.solid(LIGHT_STANDBY)
         self.rgb.play(preset("standby", 0))
         await asyncio.sleep(1.0)
         taps.arm()
-        log.info("standby: tap the lamp head twice to wake me")
-        ui.log("state", "待机：拍两下灯头唤醒")
+        how = f"拍两下灯头或叫“{WAKE_WORD}”" if WAKE_WORD else "拍两下灯头"
+        log.info("standby: tap the lamp head twice%s to wake me",
+                 f" or say {WAKE_WORD!r}" if WAKE_WORD else "")
+        ui.log("state", f"待机：{how}唤醒")
         next_mode = 0.0
+        recognizer._reset()
+        self.wake_heard = None
+        heard = self._standby_hear() if WAKE_WORD else None
         try:
             while not taps.fired.is_set():
                 try:
-                    await asyncio.wait_for(self.audio.mic_q.get(), 0.2)
+                    x = await asyncio.wait_for(self.audio.mic_q.get(), 0.2)
                 except asyncio.TimeoutError:
-                    pass
+                    x = None
+                if heard is not None and x is not None and mic_enabled():
+                    kind, pcm = recognizer.feed(x)
+                    if kind == "end":
+                        heard.put(pcm)
+                if self.wake_heard is not None:
+                    log.info("wake word wakes the lamp: %r", self.wake_heard)
+                    if self.wake_heard:
+                        self.typed_voice.append(self.wake_heard)   # "小乐小乐，找杯子": do it after waking
+                    return True
+                typed = self.inbox.poll()
+                if typed:
+                    log.info("typed command wakes the lamp: %r", typed)
+                    self.typed.extend(typed)
+                    return True
                 if time.monotonic() > next_mode:
                     next_mode = time.monotonic() + 0.5
-                    if want_mode() != "agent":
+                    # "gesture" is parallel to voice now: standby stays armed in it too. Leaving
+                    # here re-armed the tap detector every 0.5 s, so two taps were never seen.
+                    if want_mode() == "off":
                         return False
         finally:
             taps.disarm()
         return True
 
+    def _standby_hear(self):
+        """While in standby: transcribe utterances and only look for the wake word."""
+        def heard(text, raw, used, dt, t_end):
+            if not text or self.wake_heard is not None:
+                return
+            woke, cmd = wake_split(text)
+            if woke:
+                self.wake_heard = cmd.strip("，,。.！!？? ")
+            else:
+                log.info("standby: heard %r (no wake word)", text)
+        if self.standby_hear is None:
+            self.standby_hear = HearQueue(self.stt, heard)
+        return self.standby_hear
+
     async def _wake(self, agent, body, recognizer):
-        log.info("double tap -> waking up")
-        ui.log("state", "检测到拍两下，唤醒")
+        if self.typed:
+            why, txt = "typed command", "收到文字指令，唤醒"
+        elif self.wake_heard is not None:
+            why, txt = "wake word", f"听到“{WAKE_WORD}”，唤醒"
+        else:
+            why, txt = "double tap", "检测到拍两下，唤醒"
+        self.wake_heard = None
+        log.info("%s -> waking up", why)
+        ui.log("state", txt)
         if body.face is None:
             body.face = Face("calm", talking_fn=self.audio.is_playing)
         body.face.express("happy", 2.5)
@@ -1729,6 +2129,7 @@ class App:
         await wait_playback(self.audio)
         await asyncio.to_thread(self.m.wait, 10)
         self.life.start()
+        self.watch.start()
         while not self.audio.mic_q.empty():
             self.audio.mic_q.get_nowait()
         recognizer._reset()
@@ -1739,6 +2140,7 @@ class App:
 
     async def _converse(self, agent, body, recognizer):
         next_mode = 0.0
+        mic_on = mic_enabled()
         while True:
             if time.monotonic() > next_mode:
                 next_mode = time.monotonic() + 0.5
@@ -1747,9 +2149,23 @@ class App:
                     return "mode"
                 # parallel: turning the gesture mode on/off never interrupts the conversation
                 self.gesture.enable(mode == "gesture")
+                on = mic_enabled()
+                if on != mic_on:
+                    log.info("input: %s", "voice + text" if on else "text only (mic ignored)")
+                    ui.log("state", "语音 + 文字输入" if on else "只用文字输入，麦克风已忽略")
+                mic_on = on
+            while self.typed:
+                agent.on_user_text(self.typed.popleft(), source="text")
+            while self.typed_voice:
+                agent.on_user_text(WAKE_WORD + "，" + self.typed_voice.popleft())
+            for line in self.inbox.poll():
+                agent.on_user_text(line, source="text")
             try:
                 x = await asyncio.wait_for(self.audio.mic_q.get(), 0.25)
             except asyncio.TimeoutError:
+                x = None
+            if x is not None and not mic_on:
+                recognizer._reset()               # text only: the microphone is ignored
                 x = None
             if x is not None:
                 kind, pcm = recognizer.feed(x)
@@ -1783,6 +2199,7 @@ class App:
 
     async def _sleep(self, agent, body):
         self.life.stop()
+        self.watch.stop()
         body.stop_task_now("去待机")
         if not body.sleep_requested:
             await agent.say(SLEEP_LINE)

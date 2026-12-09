@@ -147,6 +147,16 @@ class Web(BaseHTTPRequestHandler):
                 out = lamp_ctl.motion_settings()
             elif args is not None and what == "motion":
                 out = lamp_ctl.set_motion(args.get("values"))
+            elif args is None and what == "vision":
+                out = lamp_ctl.vision_get()
+            elif args is not None and what == "vision":
+                out = lamp_ctl.vision_set(args.get("values"))
+            elif args is not None and what == "say":
+                out = lamp_ctl.send_text(args.get("text"))
+            elif args is None and what == "input":
+                out = lamp_ctl.get_input()
+            elif args is not None and what == "input":
+                out = lamp_ctl.set_input(bool(args.get("mic")))
             elif args is not None and what == "mode":
                 out = lamp_ctl.set_mode(str(args.get("mode")))
             else:

@@ -129,7 +129,9 @@
   .vol { display: grid; grid-template-columns: 1fr 44px; gap: 14px; align-items: center; }
   .vol .num { text-align: right; font: 400 18px/1 var(--serif); font-variant-numeric: tabular-nums; }
   #ctlNote { color: var(--faint); font-size: 11.5px; min-height: 1.6em; margin-top: 10px; }
-  .modes button.on { color: var(--bg); background: var(--txt); border-color: var(--txt); }
+  .modes button.on, .seg2 button.on { color: var(--bg); background: var(--txt); border-color: var(--txt); }
+  .say { display: grid; grid-template-columns: 1fr auto; gap: 10px; margin-top: 10px; }
+  .say input { width: 100%; box-sizing: border-box; font-size: 14px; padding: 8px 2px; }
   .param { margin-bottom: 10px; }
   .param .row { justify-content: space-between; }
   .param .val { color: var(--txt); font-variant-numeric: tabular-nums; }
@@ -190,9 +192,26 @@
       <small style="display:block;margin-top:6px">手势跟随和语音同时运行：手在手势板上方时灯头跟手，语音照常听和答。也可以直接说“打开手势”“退出手势”。释放灯臂会让语音程序收起灯臂并暂停。</small>
     </div>
     <div class="card">
+      <h3>指令输入 <span class="right help" id="sayMsg"></span></h3>
+      <div class="row seg2">
+        <button class="line" data-mic="1">语音（叫“小乐小乐”）+ 文字</button>
+        <button class="line" data-mic="0">只用文字</button>
+      </div>
+      <form class="say" id="sayForm" autocomplete="off">
+        <input type="text" id="sayText" maxlength="500" placeholder="输入指令，回车发送，例如：找一下杯子">
+        <button class="line" type="submit">发送</button>
+      </form>
+      <small style="display:block;margin-top:6px">文字指令不用叫名字，台灯待机时也会被唤醒。发新指令会打断正在做的、只执行最新的。“只用文字”时麦克风完全忽略，旁人说话不会进来。</small>
+    </div>
+    <div class="card">
       <h3>运动参数 <span class="right"><button class="sm" id="motReset">恢复默认</button></span></h3>
       <div id="motParams"></div>
       <small style="display:block;margin-top:6px">所有模式共用，1 秒内生效，下次启动也会沿用。</small>
+    </div>
+    <div class="card">
+      <h3>后台识别 <span class="right"><button class="sm" id="visReset">恢复默认</button></span></h3>
+      <div id="visParams"></div>
+      <small style="display:block;margin-top:6px">醒着时灯头静止才识别，说话和做长任务时暂停。1 秒内生效，下次启动也会沿用。</small>
     </div>
     <div class="card">
       <h3>音量</h3>
@@ -753,6 +772,22 @@ for (const b of document.querySelectorAll('.modes button')) {
     ctlPoll();
   };
 }
+function micRender(on) {
+  for (const b of document.querySelectorAll('.seg2 button')) b.classList.toggle('on', (b.dataset.mic === '1') === !!on);
+}
+for (const b of document.querySelectorAll('.seg2 button')) {
+  b.onclick = async () => {
+    try { const j = await ctlReq('input', { mic: b.dataset.mic === '1' }); micRender(j.mic); $('sayMsg').textContent = j.mic ? '语音 + 文字' : '只用文字'; }
+    catch (e) { $('sayMsg').textContent = e.message; }
+  };
+}
+$('sayForm').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const inp = $('sayText'), text = inp.value.trim();
+  if (!text) return;
+  try { await ctlReq('say', { text }); inp.value = ''; $('sayMsg').textContent = '已发送'; }
+  catch (e) { $('sayMsg').textContent = e.message; }
+};
 const mot = { spec: [], values: {}, edit: 0, timer: null };
 function motBuild() {
   const box = $('motParams'); box.innerHTML = '';
@@ -791,8 +826,53 @@ $('motReset').onclick = () => {
 };
 motLoad(); setInterval(motLoad, 5000);
 
+const vis = { spec: [], values: {}, modes: {}, edit: 0, timer: null };
+function visFmt(p, v) {
+  if (p.key === 'hands') return vis.modes[Math.round(v)] || v;
+  if (p.key === 'watch_s') return +v === 0 ? '关闭' : (+v).toFixed(1) + ' 秒';
+  return (+v).toFixed(2);
+}
+function visBuild() {
+  const box = $('visParams'); box.innerHTML = '';
+  for (const p of vis.spec) {
+    const d = document.createElement('div');
+    d.className = 'param';
+    const step = p.key === 'hands' ? 1 : p.key === 'watch_s' ? 0.1 : 0.01;
+    d.innerHTML = `<div class="row"><span>${p.label}</span><span class="val"></span></div>` +
+      `<input type="range" min="${p.min}" max="${p.max}" step="${step}"><small>${p.help}</small>`;
+    const r = d.querySelector('input'), v = d.querySelector('.val');
+    const show = () => { v.textContent = visFmt(p, r.value); };
+    r.value = vis.values[p.key]; show();
+    r.oninput = () => { show(); vis.values[p.key] = +r.value; vis.edit = Date.now(); visSend(); };
+    p.el = r; p.show = show;
+    box.appendChild(d);
+  }
+}
+function visSend() {
+  clearTimeout(vis.timer);
+  vis.timer = setTimeout(async () => {
+    try { const j = await ctlReq('vision', { values: vis.values }); vis.values = j.values; }
+    catch (e) { ctlNote(e.message); }
+  }, 200);
+}
+async function visLoad() {
+  try {
+    const j = await ctlReq('vision');
+    if (!vis.spec.length) { vis.spec = j.spec; vis.values = j.values; vis.modes = j.hand_modes; visBuild(); return; }
+    if (Date.now() - vis.edit < 3000) return;
+    vis.values = j.values;
+    for (const p of vis.spec) { p.el.value = j.values[p.key]; p.show(); }
+  } catch (e) { $('visParams').textContent = e.message; }
+}
+$('visReset').onclick = () => {
+  for (const p of vis.spec) { vis.values[p.key] = p.default; p.el.value = p.default; p.show(); }
+  vis.edit = Date.now(); visSend();
+};
+visLoad(); setInterval(visLoad, 5000);
+
 function ctlRender(s) {
   modeRender(s);
+  if (s.mic !== undefined) micRender(s.mic);
   const st = s.active || 'unknown';
   $('ctlBig').textContent = CTL_STATE[st] || st;
   const lamp = s.state && st === 'active' ? (LAMP_STATE[s.state] || s.state) : '';

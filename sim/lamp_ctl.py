@@ -22,12 +22,16 @@ VOLUME_FILE = "/home/pi/.config/lelamp/volume.json"
 CONF_DIR = "/home/pi/.config/lelamp"
 MODE_FILE = os.path.join(CONF_DIR, "mode.json")      # read by main_agent.py every 0.5 s
 AGENT_FILE = os.path.join(CONF_DIR, "agent.json")    # main_agent.py: {"arm": "held"|"released"}
+INPUT_FILE = os.path.join(CONF_DIR, "input.jsonl")   # typed commands, read by main_agent.py
+INPUT_CONF = os.path.join(CONF_DIR, "input.json")    # {"mic": bool}: voice + text, or text only
+INPUT_MAX_BYTES = 64 * 1024
 GESTURE_UNITS = ("lelamp-gesture-bridge.service", "lelamp-gesture.service")
 GESTURE_PORT = int(os.getenv("GESTURE_PORT", "8766"))
 MODES = {"agent": "语音对话", "gesture": "手势跟随（与语音并行）", "off": "释放灯臂"}
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import motion  # noqa: E402  only for the motion settings (file + limits), no hardware
+import vision_settings  # noqa: E402  background detection settings (file + limits)
 
 
 def _run(argv, timeout=10):
@@ -87,11 +91,40 @@ def status():
         "mem_free_mb": mem.get("MemAvailable"),
         "mem_total_mb": mem.get("MemTotal"),
         "mode": get_mode(),
+        "mic": get_input()["mic"],
         "mode_busy": _switch["busy"],
         "mode_msg": _switch["msg"],
         "gesture": _prop("ActiveState", GESTURE_UNITS[1]),
         "arm": (_read_json(AGENT_FILE, {}) or {}).get("arm") if active == "active" else None,
     }
+
+
+# ---------------------------------------------------------------- typed commands
+def get_input():
+    return {"ok": True, "mic": bool((_read_json(INPUT_CONF, {}) or {}).get("mic", True))}
+
+
+def set_input(mic):
+    _write_json(INPUT_CONF, {"mic": bool(mic)})
+    return get_input()
+
+
+def send_text(text):
+    """Append one typed command for main_agent.py (it reads new lines every 0.25 s)."""
+    text = " ".join(str(text or "").split())[:500]
+    if not text:
+        raise ValueError("指令是空的")
+    if _prop("ActiveState") != "active":
+        raise ValueError("台灯程序没在运行，先在上面点“启动”")
+    os.makedirs(CONF_DIR, exist_ok=True)
+    try:
+        if os.path.getsize(INPUT_FILE) > INPUT_MAX_BYTES:
+            os.remove(INPUT_FILE)        # main_agent.py notices the shrink and starts over
+    except OSError:
+        pass
+    with open(INPUT_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"t": time.time(), "text": text}, ensure_ascii=False) + "\n")
+    return {"ok": True, "text": text}
 
 
 # ---------------------------------------------------------------- motion settings
@@ -100,6 +133,19 @@ def motion_settings():
     spec = [{"key": k, "default": d, "min": lo, "max": hi, "label": lab, "help": h}
             for k, (d, lo, hi, lab, h) in motion.SETTINGS_SPEC.items()]
     return {"ok": True, "values": dict(motion.S), "spec": spec}
+
+
+def vision_get():
+    vision_settings.load(force=True)
+    spec = [{"key": k, "default": d, "min": lo, "max": hi, "label": lab, "help": h}
+            for k, (d, lo, hi, lab, h) in vision_settings.SETTINGS_SPEC.items()]
+    return {"ok": True, "values": dict(vision_settings.S), "spec": spec,
+            "hand_modes": vision_settings.HAND_MODES}
+
+
+def vision_set(upd):
+    vision_settings.load(force=True)
+    return {"ok": True, "values": vision_settings.save(upd or {})}   # main_agent re-reads within 1 s
 
 
 def set_motion(upd):
